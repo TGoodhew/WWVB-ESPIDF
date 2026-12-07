@@ -81,4 +81,65 @@ menu "WWVB Emulator Configuration"
             Number of reconnect attempts after a WiFi disconnect before
             setting WIFI_FAIL_BIT.
 
+    config WWVB_TX_WINDOW_ENABLE
+        bool "Transmit only in a nightly window (neighbour courtesy)"
+        default n
+        help
+            A strong local 60 kHz carrier also blocks neighbours' clocks from
+            receiving the real WWVB broadcast. When enabled, the carrier is only
+            transmitted:
+            - between WWVB_TX_WINDOW_START and WWVB_TX_WINDOW_END local time,
+              when radio-controlled clocks normally try to sync,
+            - for WWVB_TX_ON_DEMAND_MINUTES after boot, so pressing reset
+              transmits now, and
+            - only while the last SNTP sync is recent (WWVB_TX_MAX_SYNC_AGE_HOURS).
+            Outside those times the output is held low. When disabled, the
+            carrier is transmitted all the time.
+
+    config WWVB_TX_WINDOW_TZ
+        string "Local time zone for the transmit window (POSIX TZ)"
+        depends on WWVB_TX_WINDOW_ENABLE
+        default "PST8PDT,M3.2.0,M11.1.0"
+        help
+            POSIX TZ string used only to place the transmit window in local time.
+            The WWVB time code is always UTC. Examples:
+            "PST8PDT,M3.2.0,M11.1.0" (US Pacific), "MST7MDT,M3.2.0,M11.1.0"
+            (US Mountain), "CST6CDT,M3.2.0,M11.1.0" (US Central),
+            "EST5EDT,M3.2.0,M11.1.0" (US Eastern), "MST7" (Arizona).
+
+    config WWVB_TX_WINDOW_START
+        int "Transmit window start, local time (HHMM)"
+        depends on WWVB_TX_WINDOW_ENABLE
+        range 0 2359
+        default 2355
+        help
+            Local time the transmit window opens, as HHMM (2355 = 23:55).
+            The window may wrap past midnight.
+
+    config WWVB_TX_WINDOW_END
+        int "Transmit window end, local time (HHMM)"
+        depends on WWVB_TX_WINDOW_ENABLE
+        range 0 2359
+        default 430
+        help
+            Local time the transmit window closes, as HHMM (430 = 04:30).
+
+    config WWVB_TX_ON_DEMAND_MINUTES
+        int "Transmit after boot for this many minutes"
+        depends on WWVB_TX_WINDOW_ENABLE
+        range 0 120
+        default 15
+        help
+            Transmit for this long after boot regardless of the window, so a
+            clock can be synced on demand by pressing reset. 0 disables it.
+
+    config WWVB_TX_MAX_SYNC_AGE_HOURS
+        int "Stop transmitting if the last SNTP sync is older than (hours)"
+        depends on WWVB_TX_WINDOW_ENABLE
+        range 1 168
+        default 24
+        help
+            If SNTP hasn't synchronized for this long (for example Wi-Fi is down),
+            stop transmitting rather than send time that may have drifted.
+
 endmenu

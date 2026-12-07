@@ -69,6 +69,8 @@ void TimerSignalReenable_ISR(void *param);
 void ZeroCarrier();
 void TimerSecond_ISR(void *param);
 void TransmitSecond(time_t second);
+bool TransmitAllowed(time_t second);
+bool TxWindowContains(int minuteOfDay, int startHHMM, int endHHMM);
 void TimerSyncWait_ISR(void *param);
 #if CONFIG_WWVB_STATUS_HEARTBEAT_ENABLE
 void TimerHeartbeat_ISR(void *param);
@@ -116,6 +118,8 @@ volatile time_t lastTransmittedSecond = -1;
 volatile bool stagingFrameReady = false;
 // Set by the first SNTP sync. Later syncs only correct system time; the ticks follow it.
 volatile bool transmissionStarted = false;
+// Whether the last tick was allowed to transmit (CONFIG_WWVB_TX_WINDOW_ENABLE), to log changes.
+static bool txAllowed = true;
 TaskHandle_t frameBuilderTaskHandle = NULL;
 
 // Slot at which the frame builder is asked to build the next minute's frame.
@@ -199,6 +203,15 @@ void app_main(void)
     {
         vTaskDelay(portMAX_DELAY);
     }
+#endif
+
+#if CONFIG_WWVB_TX_WINDOW_ENABLE
+    // Local time is only used to place the transmit window; the time code itself is UTC.
+    setenv("TZ", CONFIG_WWVB_TX_WINDOW_TZ, 1);
+    tzset();
+    ESP_LOGI("TX", "Transmit window %04d-%04d local (%s), %d min after boot, sync max age %d h",
+             CONFIG_WWVB_TX_WINDOW_START, CONFIG_WWVB_TX_WINDOW_END, CONFIG_WWVB_TX_WINDOW_TZ,
+             CONFIG_WWVB_TX_ON_DEMAND_MINUTES, CONFIG_WWVB_TX_MAX_SYNC_AGE_HOURS);
 #endif
 
     ESP_LOGI("NVS", "Initializing NVS partition");
@@ -685,6 +698,15 @@ void TransmitSecond(time_t second)
     lastTransmittedSecond = second;
     slot = s;
 
+    // Neighbour courtesy: outside the transmit window the output is held low (never floated), but
+    // the frames are still kept in step so transmission resumes on the right slot.
+    bool allowed = TransmitAllowed(second);
+    if (allowed != txAllowed)
+    {
+        ESP_LOGI("TX", "%s", allowed ? "Transmit window open, carrier on" : "Outside transmit window, carrier held off");
+        txAllowed = allowed;
+    }
+
     // The active buffer must hold this minute's frame. Normally the frame built at slot 30 of the
     // previous minute is swapped in at slot 0. If there is none for this minute (the first second
     // after start-up, or system time was stepped), build it now.
@@ -710,30 +732,34 @@ void TransmitSecond(time_t second)
         }
     }
 
-    uint8_t symbol = activeWWVBBuffer[s];
-    uint64_t reduced_us;
-    switch (symbol)
-    {
-    case 2:
-        reduced_us = 800000; // Marker: 0.8 s reduced carrier
-        break;
-    case 1:
-        reduced_us = 500000; // 1: 0.5 s reduced carrier
-        break;
-    default:
-        reduced_us = 200000; // 0: 0.2 s reduced carrier
-        break;
-    }
-
     // The restore timer has always fired by now on a normal 1 s tick. Stop it in case a clock
-    // step brought this tick early, rather than failing with ESP_ERR_INVALID_STATE.
+    // step brought this tick early, rather than failing with ESP_ERR_INVALID_STATE. Outside the
+    // transmit window it stays stopped, so the carrier is never restored.
     if (esp_timer_is_active(TimerCarrierRestore))
         ESP_ERROR_CHECK(esp_timer_stop(TimerCarrierRestore));
-    ESP_ERROR_CHECK(esp_timer_start_once(TimerCarrierRestore, reduced_us));
+
+    if (allowed)
+    {
+        uint8_t symbol = activeWWVBBuffer[s];
+        uint64_t reduced_us;
+        switch (symbol)
+        {
+        case 2:
+            reduced_us = 800000; // Marker: 0.8 s reduced carrier
+            break;
+        case 1:
+            reduced_us = 500000; // 1: 0.5 s reduced carrier
+            break;
+        default:
+            reduced_us = 200000; // 0: 0.2 s reduced carrier
+            break;
+        }
+        ESP_ERROR_CHECK(esp_timer_start_once(TimerCarrierRestore, reduced_us));
 
 #ifdef WWVBDEBUG
-    printf("%c", (symbol == 2) ? 'M' : (char)('0' + symbol));
+        printf("%c", (symbol == 2) ? 'M' : (char)('0' + symbol));
 #endif
+    }
 
     // Ask for next minute's frame from slot 30 on (or at once if transmission began after slot 30).
     time_t nextMinute = minuteStart + 60;
@@ -747,11 +773,51 @@ void TransmitSecond(time_t second)
     if (s == 59)
     {
 #ifdef WWVBDEBUG
-        printf("\n");
-        LogCurrentTime();
+        if (allowed)
+        {
+            printf("\n");
+            LogCurrentTime();
+        }
 #endif
         HealthCheck_ISR();
     }
+}
+
+// True if the local minute of the day (0-1439) is inside the window from startHHMM to endHHMM
+// (local times as HHMM). The window may wrap past midnight; equal start and end mean all day.
+bool TxWindowContains(int minuteOfDay, int startHHMM, int endHHMM)
+{
+    int start = (startHHMM / 100) * 60 + (startHHMM % 100);
+    int end = (endHHMM / 100) * 60 + (endHHMM % 100);
+
+    if (start == end)
+        return true;
+    if (start < end)
+        return (minuteOfDay >= start) && (minuteOfDay < end);
+    return (minuteOfDay >= start) || (minuteOfDay < end);
+}
+
+// Neighbour courtesy (CONFIG_WWVB_TX_WINDOW_ENABLE): transmit only for a while after boot, or in the
+// nightly window while SNTP is still in sync. Always true when the option is off.
+bool TransmitAllowed(time_t second)
+{
+#if CONFIG_WWVB_TX_WINDOW_ENABLE
+    int64_t now_us = esp_timer_get_time();
+    if (now_us < (int64_t)CONFIG_WWVB_TX_ON_DEMAND_MINUTES * 60000000LL)
+        return true;
+
+    int64_t sync_age_ms = (now_us / 1000) - runtime_metrics.last_sync_time_ms;
+    if (sync_age_ms > (int64_t)CONFIG_WWVB_TX_MAX_SYNC_AGE_HOURS * 3600000LL)
+        return false;
+
+    struct tm local;
+    localtime_r(&second, &local);
+    return TxWindowContains(local.tm_hour * 60 + local.tm_min,
+                            CONFIG_WWVB_TX_WINDOW_START, CONFIG_WWVB_TX_WINDOW_END);
+#else
+    (void)second;
+    return true;
+#endif
 }
 
 void FrameBuilderTask(void *param)
@@ -850,6 +916,7 @@ void calculateDSTDays(int year, int *startDay, int *endDay)
     date.tm_year = year - 1900;
     date.tm_mon = 2;   // March (0-based)
     date.tm_mday = 1;  // March 1st
+    date.tm_hour = 12; // Noon, so a local DST change (TZ is set for the transmit window) cannot move the day
     mktime(&date);
     int firstSundayMarch = (date.tm_wday == 0) ? 1 : (8 - date.tm_wday);
     date.tm_mday = firstSundayMarch + 7; // Second Sunday
