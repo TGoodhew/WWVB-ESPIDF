@@ -31,8 +31,8 @@
 #include <nvs_flash.h>
 #include <esp_netif.h>
 #include <esp_netif_sntp.h>
-#include <wifi_provisioning/manager.h>
-#include <wifi_provisioning/scheme_ble.h>
+#include <network_provisioning/manager.h>
+#include <network_provisioning/scheme_ble.h>
 #include "wwvb_codec.h"
 
 #define WWVBDEBUG
@@ -47,9 +47,9 @@
 #endif
 
 // Function Prototypes - I wanted to keep this as a single file if people wanted to grab it and drop it into their projects
-void TimerSignalReenable_ISR();
+void TimerSignalReenable_ISR(void *param);
 void ZeroCarrier();
-void TimerSecond_ISR();
+void TimerSecond_ISR(void *param);
 void TimerMinuteAlign_ISR(void *param);
 void TimerSyncWait_ISR(void *param);
 #if CONFIG_WWVB_STATUS_HEARTBEAT_ENABLE
@@ -62,6 +62,7 @@ void SetupTimers();
 void SetupWWVBArray(uint8_t *signal);
 void calculateDSTDays(int year, int *startDay, int *endDay);
 bool isDaylightSavingTime(int year, int daysPassed);
+bool isDstAtStartOfUtcDay(int year, int dayOfYear);
 void LogCurrentTime();
 static void wifi_event_handler(void* arg, esp_event_base_t event_base, int32_t event_id, void* event_data);
 static void get_device_service_name(char *service_name, size_t max);
@@ -285,7 +286,7 @@ void SetupWiFi()
     /* Register our event handler for Wi-Fi, IP and Provisioning related events */
     ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL));
-    ESP_ERROR_CHECK(esp_event_handler_register(WIFI_PROV_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_register(NETWORK_PROV_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(PROTOCOMM_TRANSPORT_BLE_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(PROTOCOMM_SECURITY_SESSION_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL));
 
@@ -295,15 +296,15 @@ void SetupWiFi()
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
 
     /* Configuration for the provisioning manager */
-    wifi_prov_mgr_config_t wifi_prov_config = {
-        .scheme = wifi_prov_scheme_ble,
-        .scheme_event_handler = WIFI_PROV_SCHEME_BLE_EVENT_HANDLER_FREE_BTDM};
+    network_prov_mgr_config_t network_prov_config = {
+        .scheme = network_prov_scheme_ble,
+        .scheme_event_handler = NETWORK_PROV_SCHEME_BLE_EVENT_HANDLER_FREE_BTDM};
 
     /* Initialize provisioning manager with the configuration parameters set above */
-    ESP_ERROR_CHECK(wifi_prov_mgr_init(wifi_prov_config));
+    ESP_ERROR_CHECK(network_prov_mgr_init(network_prov_config));
 
     /* Let's find out if the device is provisioned */
-    ESP_ERROR_CHECK(wifi_prov_mgr_is_provisioned(&is_provisioned));
+    ESP_ERROR_CHECK(network_prov_mgr_is_wifi_provisioned(&is_provisioned));
 
     ESP_LOGI("WiFI", "Is provisioned: %s", is_provisioned ? "true" : "false");
 
@@ -325,7 +326,7 @@ void SetupWiFi()
         /* This is the structure for passing security parameters
          * for the protocomm security 1.
          */
-        wifi_prov_security1_params_t *sec_params = pop;
+        network_prov_security1_params_t *sec_params = pop;
 
         uint8_t custom_service_uuid[] = {
             /* LSB <---------------------------------------
@@ -348,17 +349,17 @@ void SetupWiFi()
             0x02,
         };
 
-        ESP_ERROR_CHECK(wifi_prov_scheme_ble_set_service_uuid(custom_service_uuid));
+        ESP_ERROR_CHECK(network_prov_scheme_ble_set_service_uuid(custom_service_uuid));
 
         /* Start provisioning service */
-        ESP_ERROR_CHECK(wifi_prov_mgr_start_provisioning(WIFI_PROV_SECURITY_1, (const void *)sec_params, service_name, NULL));
+        ESP_ERROR_CHECK(network_prov_mgr_start_provisioning(NETWORK_PROV_SECURITY_1, (const void *)sec_params, service_name, NULL));
     }
     else
     {
         ESP_LOGI("WiFi", "Already provisioned, starting Wi-Fi STA");
 
         /* We don't need the manager as device is already provisioned, so let's release it's resources */
-        wifi_prov_mgr_deinit();
+        ESP_ERROR_CHECK_WITHOUT_ABORT(network_prov_mgr_deinit());
 
         /* Start Wi-Fi station */
         ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
@@ -405,14 +406,14 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base, int32_t e
         xEventGroupSetBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
         wifi_state = WIFI_STATE_CONNECTED;
     } 
-    else if (event_base == WIFI_PROV_EVENT) 
+    else if (event_base == NETWORK_PROV_EVENT)
     {
         switch (event_id) 
         {
-            case WIFI_PROV_START:
+            case NETWORK_PROV_START:
                 ESP_LOGI("WiFi", "Provisioning started");
                 break;
-            case WIFI_PROV_CRED_RECV: 
+            case NETWORK_PROV_WIFI_CRED_RECV:
             {
                 wifi_sta_config_t *wifi_sta_cfg = (wifi_sta_config_t *)event_data;
                 ESP_LOGI("WiFi", "Received Wi-Fi credentials"
@@ -421,19 +422,19 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base, int32_t e
                          (const char *) wifi_sta_cfg->password);
                 break;
             }
-            case WIFI_PROV_CRED_FAIL: 
+            case NETWORK_PROV_WIFI_CRED_FAIL:
             {
-                wifi_prov_sta_fail_reason_t *reason = (wifi_prov_sta_fail_reason_t *)event_data;
-                ESP_LOGE("WiFi", "Provisioning failed!\n\tReason : %s" "\n\tPlease reset to factory and retry provisioning",  (*reason == WIFI_PROV_STA_AUTH_ERROR) ?  "Wi-Fi station authentication failed" : "Wi-Fi access-point not found");
+                network_prov_wifi_sta_fail_reason_t *reason = (network_prov_wifi_sta_fail_reason_t *)event_data;
+                ESP_LOGE("WiFi", "Provisioning failed!\n\tReason : %s" "\n\tPlease reset to factory and retry provisioning",  (*reason == NETWORK_PROV_WIFI_STA_AUTH_ERROR) ?  "Wi-Fi station authentication failed" : "Wi-Fi access-point not found");
                 break;
             }
-            case WIFI_PROV_CRED_SUCCESS:
+            case NETWORK_PROV_WIFI_CRED_SUCCESS:
                 ESP_LOGI("WiFi", "Provisioning successful");
                 break;
-            case WIFI_PROV_END:
+            case NETWORK_PROV_END:
                 /* De-initialize manager once provisioning is finished */
                 provisioning_in_progress = false;
-                wifi_prov_mgr_deinit();
+                ESP_ERROR_CHECK_WITHOUT_ABORT(network_prov_mgr_deinit());
                 /* Now attempt to connect with the provisioned credentials */
                 ESP_LOGI("WiFi", "Provisioning complete, connecting to AP");
                 ESP_ERROR_CHECK(esp_wifi_connect());
@@ -491,7 +492,11 @@ void SetupWWVBArray(uint8_t *signal)
     setDUT1(signal); // We're ignoring DUT1 as it has been deprecated and not used in this scenario
     setLeapYear(utcTime.tm_year + 1900, signal);
     setLeapSecond(false, signal); // Ignore leap seconds in this scenario
-    setDST(isDaylightSavingTime(utcTime.tm_year + 1900, utcTime.tm_yday + 1), signal);
+    // Bit 58 = DST at the start of this UTC day, bit 57 = DST at its end, so change days
+    // are announced as "DST begins today" (57/58 = 1/0) or "DST ends today" (0/1).
+    int frameYear = utcTime.tm_year + 1900;
+    int frameDay = utcTime.tm_yday + 1;
+    setDST(isDstAtStartOfUtcDay(frameYear, frameDay), isDaylightSavingTime(frameYear, frameDay), signal);
 }
 
 void SetupTimers()
@@ -569,8 +574,9 @@ void TimerHeartbeat_ISR(void *param)
 #endif
 
 // All the bit/marker timers just reenable the 50%^ duty cycle of the 60KHz signal
-void IRAM_ATTR TimerSignalReenable_ISR()
+void IRAM_ATTR TimerSignalReenable_ISR(void *param)
 {
+    (void)param;
     //analogWrite(A0, 127);
     ESP_ERROR_CHECK(ledc_set_duty(ledc_channel.speed_mode, ledc_channel.channel, 127));
     ESP_ERROR_CHECK(ledc_update_duty(ledc_channel.speed_mode, ledc_channel.channel));
@@ -787,4 +793,18 @@ bool isDaylightSavingTime(int year, int daysPassed)
     int startDay, endDay;
     calculateDSTDays(year, &startDay, &endDay);
     return (daysPassed >= startDay && daysPassed < endDay);
+}
+
+// DST status at 00:00 UTC on the given UTC day, which is the status at the end of the
+// previous UTC day. On 1 January that is 31 December of the previous year.
+bool isDstAtStartOfUtcDay(int year, int dayOfYear)
+{
+    if (dayOfYear > 1)
+    {
+        return isDaylightSavingTime(year, dayOfYear - 1);
+    }
+
+    int prevYear = year - 1;
+    bool prevIsLeap = ((prevYear % 4 == 0) && (prevYear % 100 != 0)) || (prevYear % 400 == 0);
+    return isDaylightSavingTime(prevYear, prevIsLeap ? 366 : 365);
 }

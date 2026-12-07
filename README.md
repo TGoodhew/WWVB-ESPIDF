@@ -14,7 +14,7 @@ The firmware provisions Wi-Fi over BLE, synchronizes UTC from SNTP, encodes the 
 
 ## What The Firmware Does
 
-- Uses ESP-IDF Wi-Fi provisioning over BLE with `WIFI_PROV_SECURITY_1`.
+- Uses Espressif network provisioning over BLE with `NETWORK_PROV_SECURITY_1`.
 - Advertises with a provisioning service name in the form `PROV_XXXXXX`, derived from STA MAC bytes 3 through 5.
 - Waits for Wi-Fi before starting SNTP.
 - Uses `CONFIG_WWVB_NTP_SERVER` as the SNTP host.
@@ -46,7 +46,10 @@ Behavior currently implemented in code:
 - Marker `M`: carrier suppressed for `800 ms`
 - DUT1 slots `36, 37, 38, 40, 41, 42, 43` are always encoded as `0`
 - Leap second is always encoded as `false`
-- DST bits are driven from `calculateDSTDays()` and `isDaylightSavingTime()` in `main/main.c`
+- DST bits follow NIST SP 432: bit 57 is the DST status at the end of the frame's UTC day and
+  bit 58 the status at its start, so the US change days are sent as `10` (DST begins today) and
+  `01` (DST ends today). They are driven from `calculateDSTDays()`, `isDaylightSavingTime()` and
+  `isDstAtStartOfUtcDay()` in `main/main.c`
 
 ## Configuration
 
@@ -96,7 +99,22 @@ For production use, change `CONFIG_WWVB_WIFI_POP` from the default value. The so
 
 ## Build
 
-This repository is an ESP-IDF project with `idf >= 5.0` declared in `main/idf_component.yml`.
+This repository is an ESP-IDF project, currently built and tested with ESP-IDF v6.1.1
+(`idf >= 5.1` is declared in `main/idf_component.yml`).
+Both the firmware and test projects declare `espressif/network_provisioning` as a
+managed dependency; ESP-IDF downloads it automatically during configuration.
+This replaces the built-in `wifi_provisioning` component removed in ESP-IDF 6.
+
+`sdkconfig` is not committed. Both projects carry an `sdkconfig.defaults` that sets:
+
+- 4MB flash (Adafruit Huzzah32 / ESP32-WROOM-32).
+- The partition table: the firmware uses the custom `partitions.csv` (2MB factory app);
+  the test project uses ESP-IDF's "single app (large)" table. The BLE provisioning build
+  (~1.3MB) does not fit the default 1MB app partition.
+- Bluetooth, Bluedroid, BLE, and protocomm Security 1 (Security 1 is disabled by default in ESP-IDF 6).
+
+Defaults only apply when `sdkconfig` is generated, so if you already have an `sdkconfig`,
+delete it (or run `idf.py fullclean` and remove it) to pick them up, or set the options in `menuconfig`.
 
 Build the firmware from the repository root:
 
@@ -136,7 +154,7 @@ idf.py -p COM3 flash monitor
 
 When unprovisioned, the device starts BLE provisioning with:
 
-- Security mode: `WIFI_PROV_SECURITY_1`
+- Security mode: `NETWORK_PROV_SECURITY_1`
 - PoP: `CONFIG_WWVB_WIFI_POP`
 - Service name format: `PROV_XXXXXX`
 

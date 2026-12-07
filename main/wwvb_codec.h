@@ -13,6 +13,6 @@ void setMarkersAndIndicators(uint8_t *signal);
 void setDUT1(uint8_t *signal);
 void setLeapYear(uint16_t year, uint8_t *signal);
 void setLeapSecond(bool IsLeap, uint8_t *signal);
-void setDST(bool IsDST, uint8_t *signal);
+void setDST(bool dstAtStartOfDay, bool dstAtEndOfDay, uint8_t *signal);
 
 #endif

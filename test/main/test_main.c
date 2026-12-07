@@ -22,7 +22,7 @@ void setMarkersAndIndicators(uint8_t *signal);
 void setDUT1(uint8_t *signal);
 void setLeapYear(uint16_t year, uint8_t *signal);
 void setLeapSecond(bool IsLeap, uint8_t *signal);
-void setDST(bool IsDST, uint8_t *signal);
+void setDST(bool dstAtStartOfDay, bool dstAtEndOfDay, uint8_t *signal);
 void calculateDSTDays(int year, int *startDay, int *endDay);
 bool isDaylightSavingTime(int year, int daysPassed);
 
@@ -146,13 +146,30 @@ TEST_CASE("setLeapSecond and setDST set control bits", "[wwvb]")
     setLeapSecond(false, signal);
     TEST_ASSERT_EQUAL_UINT8(0, signal[56]);
 
-    setDST(true, signal);
+    // DST in effect all day
+    setDST(true, true, signal);
     TEST_ASSERT_EQUAL_UINT8(1, signal[57]);
     TEST_ASSERT_EQUAL_UINT8(1, signal[58]);
 
-    setDST(false, signal);
+    // Standard time all day
+    setDST(false, false, signal);
     TEST_ASSERT_EQUAL_UINT8(0, signal[57]);
     TEST_ASSERT_EQUAL_UINT8(0, signal[58]);
+}
+
+TEST_CASE("setDST announces change days per NIST bit 57/58 definition", "[wwvb]")
+{
+    uint8_t signal[60] = {0};
+
+    // DST begins today: off at 00:00 UTC, on at 24:00 UTC -> 57/58 = 1/0
+    setDST(false, true, signal);
+    TEST_ASSERT_EQUAL_UINT8(1, signal[57]);
+    TEST_ASSERT_EQUAL_UINT8(0, signal[58]);
+
+    // DST ends today: on at 00:00 UTC, off at 24:00 UTC -> 57/58 = 0/1
+    setDST(true, false, signal);
+    TEST_ASSERT_EQUAL_UINT8(0, signal[57]);
+    TEST_ASSERT_EQUAL_UINT8(1, signal[58]);
 }
 
 TEST_CASE("isDaylightSavingTime returns expected seasonal values", "[wwvb]")

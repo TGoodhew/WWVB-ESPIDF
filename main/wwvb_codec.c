@@ -123,8 +123,11 @@ void setLeapSecond(bool IsLeap, uint8_t *signal)
     signal[56] = IsLeap ? 1 : 0;
 }
 
-void setDST(bool IsDST, uint8_t *signal)
+// NIST SP 432: bit 57 is the DST status at 24:00 UTC (end of the current UTC day) and
+// bit 58 the status at 00:00 UTC (start of the day). 57/58 = 1/0 means DST begins today,
+// 0/1 means DST ends today; receivers apply the change at 02:00 local time.
+void setDST(bool dstAtStartOfDay, bool dstAtEndOfDay, uint8_t *signal)
 {
-    signal[57] = IsDST ? 1 : 0;
-    signal[58] = IsDST ? 1 : 0;
+    signal[57] = dstAtEndOfDay ? 1 : 0;
+    signal[58] = dstAtStartOfDay ? 1 : 0;
 }
