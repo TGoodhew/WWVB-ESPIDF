@@ -30,7 +30,8 @@ The firmware provisions Wi-Fi over BLE, synchronizes UTC from SNTP, encodes the 
 - Can optionally transmit only in a nightly window and for a while after boot, to leave the real
   WWVB signal clear for neighbours' clocks the rest of the time (off by default, see
   [Transmit window](#transmit-window-neighbour-courtesy)).
-- Reduces carrier duty to `0` for symbol timing, then restores duty to `127`.
+- Holds the output low (duty `0`) for the reduced-carrier part of each symbol, then restores 50% duty
+  (duty `1` at 1-bit resolution). The output is never floated, so a coil can't kick back.
 - Emits `HEALTH` log lines once per minute with frame, timing, Wi-Fi, and SNTP counters.
 - Prints `0`, `1`, and `M` once per second because `WWVBDEBUG` is enabled in `main/main.c` as checked in.
 
@@ -339,7 +340,9 @@ Flash the normal firmware again afterwards with `idf.py -p COM3 flash`. Alternat
 
 - **Function:** Freq 1.
 - **Input:** DC coupling, 1 MΩ, ×1 attenuation (×10 with a 10× probe).
-- **Filter:** 100 kHz low-pass filter on.
+- **Filter:** 100 kHz low-pass filter on. Without it the counter triggers on the fast ringing at
+  each edge: frequency still reads correctly, but duty cycle, pulse width and totalize readings are
+  wrong (for example 0.24% duty and 60,142 counts in 1 s, instead of about 50% and 59,999).
 - **Trigger:** auto, 50%.
 - **Gate time:** 1 s, or 10 s for more digits.
 
@@ -352,19 +355,86 @@ firmware uses 1-bit duty resolution from the 80 MHz APB clock, which gets closes
 
 | LEDC setting | Divider | Calculated | Measured (Huzzah32) |
 |---|---|---|---|
-| 1-bit, APB 80 MHz (current) | 666 + 171/256 | 59,999.88 Hz | 59,999.620 Hz |
+| 1-bit, APB 80 MHz (current) | 666 + 171/256 | 59,999.88 Hz | 59,999.60 to 59,999.68 Hz |
 | 1-bit, `LEDC_AUTO_CLK` (picks the 1 MHz REF_TICK) | 8 + 85/256 | 60,009.38 Hz | 60,009.117 Hz |
 | 8-bit, APB 80 MHz (before #72) | 5 + 53/256 | 60,015.00 Hz | 60,014.747 Hz |
 
 - On top of the calculated value, add the board crystal's error, typically ±10–20 ppm (about
   ±0.6–1.2 Hz).
-- The measured values above are 10 s gate readings on an HP 53131A using its internal timebase.
-  All three are about −4.3 ppm from the calculated value, which is the board crystal and the
-  counter's timebase together. Use an external GPS reference to separate the two.
+- Measured on an HP 53131A with a 10 s gate. The current 1-bit row was measured against a Z3805A
+  GPSDO reference at several times on 2026-12-07. The other two rows are single readings on the
+  counter's internal oven timebase (option 010), which agreed with the GPSDO to better than
+  0.01 ppm, so those readings need no correction.
+- The difference from the calculated value is the Huzzah32's 40 MHz crystal: −3.4 to −4.7 ppm on
+  this board. It isn't constant. The carrier wandered by about 0.5 ppm (30 mHz) over ten minutes
+  at a time, so quote a ppm figure together with when it was taken.
+- Over 10 consecutive 1 s gates the carrier scattered by 0.55 mHz (1σ, 9 × 10⁻⁹), so a 1 s gate is
+  enough for a single reading.
 - Don't remove `.clk_cfg = LEDC_USE_APB_CLK` from `Setup60KHzOutput()`. With `LEDC_AUTO_CLK`, the
   ESP32 driver tries REF_TICK first, and at 1-bit resolution that gives a carrier 9 Hz high.
 - The LEDC fractional divider alternates between adjacent divisors, so single-period readings
   show about 12.5 ns of jitter. A 1 s gate averages it out.
+
+## Antenna and driver
+
+### Current wiring: coil straight from the GPIO
+
+The prototype has a ferrite rod coil from a clock-receiver kit wired directly from **GPIO26** (A0 on
+the Huzzah32) to **GND**, with nothing in series or in parallel. It works over short distances,
+but it's a weak transmitter and it stresses the pin.
+
+![Voltage across the coil, 500 mV/div, 5 µs/div](images/CoilVoltageDirectDrive.png)
+
+Measured across the coil with a 10× probe (set the scope channel to 10× as well):
+
+| Parameter | Value |
+|---|---|
+| Peak-to-peak | 3.2 V |
+| High level | +1.48 V, sagging to about +1.0 V by the end of each half cycle |
+| Low level | −0.90 V, flat |
+| Average | +0.13 V |
+
+- **The pin is pulled below ground.** When the pin switches low, the coil's current keeps flowing
+  and drags the pin negative until its protection diode clamps it at about −0.9 V. That's every
+  cycle, 60,000 times a second, and well below the −0.3 V minimum the ESP32 datasheet allows on an
+  I/O pin.
+- **The pin is overloaded when high.** The pin only gets to +1.5 V instead of 3.3 V, so about 2 V is
+  lost across its own output transistor. That means a large current, likely at or beyond the pin's
+  drive rating.
+- **Little of that current radiates.** With no resonating capacitor, the coil current is mostly
+  DC plus a small 60 kHz ripple, and only the 60 kHz part produces the field the clock receives.
+
+### Recommended driver
+
+To fix both problems, drive the coil from a proper driver and series-resonate it at 60 kHz:
+
+- **Driver:** a MOSFET gate driver such as a TC4420 or UCC27524 running from 5 V, or an H-bridge
+  such as a DRV8833, fed from GPIO26. The firmware already holds the output low during
+  reduced-carrier periods instead of floating it, so the driver never sees an open input while the
+  tank is ringing.
+- **Series capacitor:** C = 1 / ((2π × 60 kHz)² × L). For a typical 1.5 mH clock rod that's about
+  4.7 nF. Use a C0G/NP0 or polypropylene capacitor rated for **630 V or more**: at resonance the
+  coil and capacitor each carry a large voltage, about 170 V at 0.3 A through 1.5 mH.
+- **Current:** expect about 0.3 A of 60 kHz current in the coil, against an estimated 2–4 mA for an
+  unresonated coil (see #72). That's roughly +38 dB of field and about 4× the range. Don't push a
+  kit coil much past 0.3 A, because its fine wire overheats first.
+- **Tuning:** with the carrier test firmware running, adjust C (or add small trim capacitors) for
+  maximum current. Measure the current as the voltage across a small sense resistor (for example
+  1 Ω) in series with the coil, not with a probe across the coil, which sits at a hundred volts or
+  more at resonance.
+
+Keep the field small anyway. A strong local 60 kHz carrier also blocks your neighbours' clocks from
+receiving the real WWVB broadcast; the [transmit window](#transmit-window-neighbour-courtesy)
+limits when it's on.
+
+## Known limitations
+
+- **No phase modulation.** Since 2012 WWVB also carries a BPSK phase-modulated time code alongside
+  the amplitude code. This firmware generates the amplitude code only, so clocks built on the
+  Everset ES100 receiver, which uses the phase code, will not sync. Clocks that read the
+  amplitude code, which is most consumer clocks, are unaffected.
+- **DUT1 and leap seconds** are always sent as zero (see
+  [WWVB Encoding Implemented Here](#wwvb-encoding-implemented-here)).
 
 ## Troubleshooting
 
