@@ -51,8 +51,15 @@
 #pragma message("WARNING: CONFIG_WWVB_CARRIER_TEST is enabled - this build outputs a continuous carrier only, no WWVB time code.")
 #endif
 
-// LEDC duty for full carrier: 50% at the current 8-bit duty resolution (see Setup60KHzOutput)
-#define WWVB_DUTY_FULL 127
+// LEDC duty resolution for the carrier. The LEDC clock divider is fixed point with 1/256 steps,
+// and a coarser duty resolution leaves a larger divider, so the rounding error is smaller.
+// From the 80 MHz APB clock: 1-bit gives 59,999.88 Hz, while 8-bit gives 60,015.0 Hz (+250 ppm),
+// which sits on the edge of a WWVB receiver's narrow crystal filter (issue #72).
+#define WWVB_DUTY_RESOLUTION LEDC_TIMER_1_BIT
+// LEDC duty for full carrier: 50% at 1-bit resolution
+#define WWVB_DUTY_FULL 1
+// LEDC duty for reduced carrier: output held low (never floated, so a resonant coil can't kick back)
+#define WWVB_DUTY_REDUCED 0
 
 // Function Prototypes - I wanted to keep this as a single file if people wanted to grab it and drop it into their projects
 void TimerSignalReenable_ISR(void *param);
@@ -748,23 +755,26 @@ void HealthCheck_ISR()
 
 void ZeroCarrier()
 {
-    ESP_ERROR_CHECK(ledc_set_duty(ledc_channel.speed_mode, ledc_channel.channel, 0));
+    ESP_ERROR_CHECK(ledc_set_duty(ledc_channel.speed_mode, ledc_channel.channel, WWVB_DUTY_REDUCED));
     ESP_ERROR_CHECK(ledc_update_duty(ledc_channel.speed_mode, ledc_channel.channel));
 }
 
 void Setup60KHzOutput()
 {
     ledc_timer_config_t ledc_timer = {
-        .duty_resolution = LEDC_TIMER_8_BIT, // resolution of PWM duty
+        .duty_resolution = WWVB_DUTY_RESOLUTION, // resolution of PWM duty
         .freq_hz = wwvb_carrier_freq_hz,      // frequency of PWM signal
         .speed_mode = LEDC_HIGH_SPEED_MODE,   // timer mode
-        .timer_num = LEDC_TIMER_0             // timer index
+        .timer_num = LEDC_TIMER_0,            // timer index
+        // Pin the 80 MHz APB clock. LEDC_AUTO_CLK tries the 1 MHz REF_TICK first, and at 1-bit
+        // resolution its divider (8 + 85/256) is coarse enough to give 60,009.4 Hz.
+        .clk_cfg = LEDC_USE_APB_CLK
     };
     
     ESP_ERROR_CHECK(ledc_timer_config(&ledc_timer));
 
     ledc_channel.channel = LEDC_CHANNEL_0;
-    ledc_channel.duty = 0; // Hold output low until SNTP synchronization
+    ledc_channel.duty = WWVB_DUTY_REDUCED; // Hold output low until SNTP synchronization
     ledc_channel.gpio_num = wwvb_output_gpio;
     ledc_channel.speed_mode = LEDC_HIGH_SPEED_MODE;
     ledc_channel.timer_sel = LEDC_TIMER_0;

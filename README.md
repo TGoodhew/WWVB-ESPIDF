@@ -88,7 +88,7 @@ For example, you can override these defaults in your project's `sdkconfig` with:
 Other configuration details that are hardcoded in source:
 
 - SNTP sync wait timeout is `10 seconds`.
-- The LEDC duty resolution is `8-bit`.
+- The LEDC duty resolution is `1-bit`, clocked from the 80 MHz APB clock (see [Expected readings](#expected-readings)).
 - The provisioning BLE service UUID is set in `main/main.c`.
 
 Configure the application with:
@@ -247,10 +247,22 @@ Let the board warm up for a few minutes before taking a final reading.
 
 ### Expected readings
 
-- With the current 8-bit LEDC duty resolution: about **60,015.0 Hz**. The LEDC divider can't
-  hit 60 kHz exactly at that resolution.
-- With 1-bit resolution: about **59,999.88 Hz**.
-- On top of either, the board crystal's error, typically ±10–20 ppm (about ±0.6–1.2 Hz).
+The LEDC clock divider is fixed point in 1/256 steps, so the output can only land near 60 kHz. The
+firmware uses 1-bit duty resolution from the 80 MHz APB clock, which gets closest:
+
+| LEDC setting | Divider | Calculated | Measured (Huzzah32) |
+|---|---|---|---|
+| 1-bit, APB 80 MHz (current) | 666 + 171/256 | 59,999.88 Hz | 59,999.620 Hz |
+| 1-bit, `LEDC_AUTO_CLK` (picks the 1 MHz REF_TICK) | 8 + 85/256 | 60,009.38 Hz | 60,009.117 Hz |
+| 8-bit, APB 80 MHz (before #72) | 5 + 53/256 | 60,015.00 Hz | 60,014.747 Hz |
+
+- On top of the calculated value, add the board crystal's error, typically ±10–20 ppm (about
+  ±0.6–1.2 Hz).
+- The measured values above are 10 s gate readings on an HP 53131A using its internal timebase.
+  All three are about −4.3 ppm from the calculated value, which is the board crystal and the
+  counter's timebase together. Use an external GPS reference to separate the two.
+- Don't remove `.clk_cfg = LEDC_USE_APB_CLK` from `Setup60KHzOutput()`. With `LEDC_AUTO_CLK`, the
+  ESP32 driver tries REF_TICK first, and at 1-bit resolution that gives a carrier 9 Hz high.
 - The LEDC fractional divider alternates between adjacent divisors, so single-period readings
   show about 12.5 ns of jitter. A 1 s gate averages it out.
 
