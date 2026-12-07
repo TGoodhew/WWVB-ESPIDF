@@ -18,9 +18,14 @@ The firmware provisions Wi-Fi over BLE, synchronizes UTC from SNTP, encodes the 
 - Advertises with a provisioning service name in the form `PROV_XXXXXX`, derived from STA MAC bytes 3 through 5.
 - Waits for Wi-Fi before starting SNTP.
 - Uses `CONFIG_WWVB_NTP_SERVER` as the SNTP host.
-- Builds a full 60-symbol WWVB frame for the next UTC minute, not the current minute.
-- Uses two 60-byte buffers and swaps them only at slot `0` to avoid mid-frame corruption.
-- Starts transmission on the next UTC minute boundary after the first SNTP synchronization callback.
+- Starts transmission at the next whole second after the first SNTP synchronization, mid-minute if
+  need be. Later SNTP resyncs only correct system time; they don't touch the timers or frames.
+- Re-arms the second tick every second for the next whole second of system time, and takes the slot
+  from the time itself (`second % 60`), so the transmitted seconds stay on UTC and a resync can't
+  shift or corrupt the frame (see [Second timing](#second-timing)).
+- Builds each 60-symbol frame for an explicit UTC minute: the next minute's frame is built at
+  slot 30 and swapped in at slot `0`. If no frame is ready for the current minute (at start-up, or
+  after a large clock step), the tick builds one on the spot.
 - Drives the WWVB carrier with ESP-IDF LEDC PWM on `CONFIG_WWVB_OUTPUT_GPIO`.
 - Reduces carrier duty to `0` for symbol timing, then restores duty to `127`.
 - Emits `HEALTH` log lines once per minute with frame, timing, Wi-Fi, and SNTP counters.
@@ -143,7 +148,7 @@ First boot behavior:
 - If the device is not provisioned, it starts BLE provisioning.
 - After credentials are received and provisioning ends, it connects as a Wi-Fi station.
 - After Wi-Fi connects, it initializes SNTP.
-- After the first SNTP synchronization, it prepares both WWVB buffers and starts transmission on the next UTC minute boundary.
+- After the first SNTP synchronization, it asks for a second, delay-compensated sync and starts transmission at the next whole second.
 
 To clear saved provisioning data and start over:
 
@@ -178,7 +183,7 @@ What exists in the codebase today:
 
 - `test/main/test_main.c` defines codec-focused Unity tests.
 - `test/main/main_under_test.c` includes `main/main.c` directly with macro-based test doubles for timers, GPIO, LEDC, task notify, Wi-Fi, and event groups.
-- There are `31` `TEST_CASE(...)` definitions across those two files.
+- There are `40` `TEST_CASE(...)` definitions across those two files.
 - The test app starts `unity_run_menu()`, so the runner is interactive over the serial console.
 
 Build and run the test project:
@@ -198,10 +203,60 @@ Coverage areas in the current tests:
 - Marker and reserved slot handling
 - Leap-year, leap-second, and DST control bits
 - DST boundary calculations across multiple years
-- `SetupWWVBArray()` rollover behavior
-- `TimerSecond_ISR()` symbol timing and buffer swap behavior
+- `BuildWWVBFrame()` rollover behavior
+- `TimerSecond_ISR()` symbol timing, re-arming to the next whole second, slot taken from system time,
+  frame swap or rebuild at the minute boundary (including a tick a few ms early), and duplicate ticks
+- `SNTP_callback()` first sync, and a mid-minute resync that leaves the slot sequence unchanged
 - Provisioning service name formatting
 - Selected Wi-Fi event handler state transitions and retry behavior
+
+## Second timing
+
+Each WWVB second starts when the carrier drops. The firmware keeps those drops on the UTC second
+like this:
+
+- The second tick is a one-shot `esp_timer` that re-arms itself every second, for the next whole
+  second of system time (`gettimeofday()`). It never free-runs on the board crystal, so it can't
+  drift away from UTC between SNTP syncs.
+- The tick works out which second it's for by rounding system time to the nearest whole second, and
+  takes the slot as `second % 60`. A tick a few ms early or late still sends the right symbol, and
+  after an SNTP resync moves the clock, the next tick simply lands on the corrected second. A tick
+  that maps to a second already sent (the clock stepped back) is skipped.
+- lwIP's SNTP client is built with `SNTP_COMP_ROUNDTRIP=1` (set in the top-level
+  `CMakeLists.txt`), so it corrects for network delay. lwIP skips that correction at the very first
+  sync, when the clock still reads 1970, so the firmware asks for a second sync immediately after the
+  first.
+
+The `HEALTH` line reports the tick timing: `off` and `maxOff` are how late (or early, if negative)
+the tick ran against system time, `dup` counts skipped duplicate ticks, `rebuilt` counts frames built
+at the tick instead of swapped in, and `step` is how far the last SNTP resync moved system time.
+
+### Measured against GPS
+
+Measured with a Z3805A GPSDO's 1 PPS output on a second scope channel (through a 50 Ω
+feedthrough), triggering on the PPS and timing the carrier drop on the coil. Negative means the
+WWVB second started before the GPS second.
+
+| Firmware | Carrier drop vs GPS second |
+|---|---|
+| Before #72: free-running 1 s timer, phase set once at the first sync | +47 ms |
+| Re-armed tick, SNTP without delay compensation | +9.5 ms, +8.9 ms |
+| Re-armed tick, SNTP with delay compensation (current) | −7.9, −5.5, −1.5, −4.4 ms |
+
+- The tick itself runs 0.13–0.17 ms after the whole second of system time, so almost all of the
+  remaining error is in system time, which comes from SNTP over Wi-Fi.
+- With the resync interval cut to 15 s for testing, consecutive syncs mostly moved the clock by less
+  than ±7 ms, with occasional outliers of −49 ms and +77 ms. With the default hourly resync, expect
+  the second to sit within a few ms of UTC most of the time, and occasionally a few tens of ms off
+  for an hour.
+- Over 13 resyncs in that test, every frame decoded correctly and no second was skipped or sent
+  twice.
+- A radio-controlled clock only resolves whole seconds, so any of these errors is invisible on the
+  clock.
+
+To repeat the measurement, trigger the scope on the PPS rising edge, set 2 ms/div with the trigger
+at the centre, and read where the carrier drops. Peak-detect acquisition shows the carrier envelope
+cleanly at slow timebases.
 
 ## Measuring the carrier frequency
 
@@ -287,7 +342,7 @@ firmware uses 1-bit duty resolution from the 80 MHz APB clock, which gets closes
 - Check for `got ip:` in the serial log before expecting SNTP to succeed.
 - Verify outbound access to the host configured by `CONFIG_WWVB_NTP_SERVER`.
 - The code waits up to `10` seconds for the first SNTP synchronization attempt.
-- Transmission does not start until the SNTP callback has prepared both frame buffers.
+- Transmission does not start until the first SNTP synchronization; the log then shows `WWVB transmission starts in N ms`.
 
 ### No WWVB output on the GPIO pin
 
@@ -300,7 +355,8 @@ firmware uses 1-bit duty resolution from the 80 MHz APB clock, which gets closes
 - Confirm the target clock actually receives WWVB at `60 kHz`.
 - Move the clock physically close to the ESP32 and coupling hardware.
 - Use an oscilloscope or frequency counter to verify the carrier and the `200 ms`, `500 ms`, and `800 ms` pulse timings.
-- Check that the minute boundary swap is happening cleanly by looking at the serial debug output and `HEALTH` logs.
+- Check that the minute boundary swap is happening cleanly by looking at the serial debug output and `HEALTH` logs:
+  `sw` should go up by one each minute and `rebuilt` should stay at `1` (the start-up frame).
 
 ### Serial monitor output is missing or unreadable
 
