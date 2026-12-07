@@ -1,6 +1,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/time.h>
 
 #include "unity.h"
 
@@ -10,17 +11,20 @@
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
 
-// These two can't pick up a prototype from the renamed header declaration (one is a macro,
-// the other is already declared above), and C23 rejects implicit declarations.
+// These can't pick up a prototype from the renamed header declaration (a macro, or a header
+// already included above), and C23 rejects implicit declarations.
 BaseType_t test_xTaskNotifyGive(TaskHandle_t xTaskToNotify);
 EventBits_t test_xEventGroupSetBits(EventGroupHandle_t xEventGroup, const EventBits_t uxBitsToSet);
+int test_gettimeofday(struct timeval *tv, void *tz);
 
 // Redirect selected runtime dependencies to deterministic test doubles.
 #define app_main wwvb_app_main_disabled_for_tests
 #define time test_time
+#define gettimeofday test_gettimeofday
 #define esp_timer_get_time test_esp_timer_get_time
 #define esp_timer_start_once test_esp_timer_start_once
 #define esp_timer_start_periodic test_esp_timer_start_periodic
+#define esp_timer_stop test_esp_timer_stop
 #define esp_timer_is_active test_esp_timer_is_active
 #define gpio_set_level test_gpio_set_level
 #define ledc_set_duty test_ledc_set_duty
@@ -31,15 +35,18 @@ EventBits_t test_xEventGroupSetBits(EventGroupHandle_t xEventGroup, const EventB
 #undef xEventGroupSetBits
 #define xEventGroupSetBits test_xEventGroupSetBits
 #define esp_wifi_get_mac test_esp_wifi_get_mac
+#define sntp_restart test_sntp_restart
 
 // Compile production source into this translation unit so static symbols
 // can be directly tested here.
 #include "../../main/main.c"
 
 #undef time
+#undef gettimeofday
 #undef esp_timer_get_time
 #undef esp_timer_start_once
 #undef esp_timer_start_periodic
+#undef esp_timer_stop
 #undef esp_timer_is_active
 #undef gpio_set_level
 #undef ledc_set_duty
@@ -48,21 +55,32 @@ EventBits_t test_xEventGroupSetBits(EventGroupHandle_t xEventGroup, const EventB
 #undef esp_wifi_connect
 #undef xEventGroupSetBits
 #undef esp_wifi_get_mac
+#undef sntp_restart
+
+#define MAX_TIMER_STARTS 8
+
+typedef struct
+{
+	esp_timer_handle_t handle;
+	uint64_t timeout_us;
+} timer_start_t;
 
 typedef struct
 {
 	time_t fake_now;
 	int time_calls;
+	struct timeval fake_tv;
 	int64_t fake_now_us;
 	int esp_timer_get_time_calls;
 
-	esp_timer_handle_t start_once_handle;
-	uint64_t start_once_period_us;
+	timer_start_t start_once[MAX_TIMER_STARTS];
 	int start_once_calls;
 
 	esp_timer_handle_t start_periodic_handle;
 	uint64_t start_periodic_period_us;
 	int start_periodic_calls;
+
+	int stop_calls;
 
 	esp_timer_handle_t active_timer_handle;
 
@@ -84,6 +102,8 @@ typedef struct
 
 	uint8_t fake_mac[6];
 	int wifi_get_mac_calls;
+
+	int sntp_restart_calls;
 } test_fakes_t;
 
 static test_fakes_t g_fakes;
@@ -95,19 +115,23 @@ static void reset_test_fakes(void)
 	memset(WWVBBufferB, 0, sizeof(WWVBBufferB));
 	activeWWVBBuffer = WWVBBufferA;
 	stagingWWVBBuffer = WWVBBufferB;
+	activeFrameMinute = -1;
+	stagingFrameMinute = -1;
+	builderTargetMinute = -1;
+	lastTransmittedSecond = -1;
 	slot = 0;
 	stagingFrameReady = false;
+	transmissionStarted = false;
+	lastTickSystemUs = 0;
+	lastTickTimerUs = 0;
 	frameBuilderTaskHandle = NULL;
 	s_retry_num = 0;
 	provisioning_in_progress = false;
 	wifi_state = WIFI_STATE_DISCONNECTED;
 	memset(&runtime_metrics, 0, sizeof(runtime_metrics));
 
-	TimerBit0 = (esp_timer_handle_t)0x10;
-	TimerBit1 = (esp_timer_handle_t)0x11;
-	TimerBitMarker = (esp_timer_handle_t)0x12;
+	TimerCarrierRestore = (esp_timer_handle_t)0x10;
 	TimerSecond = (esp_timer_handle_t)0x13;
-	TimerMinuteAlign = (esp_timer_handle_t)0x14;
 	TimerSyncWait = (esp_timer_handle_t)0x15;
 #if CONFIG_WWVB_STATUS_HEARTBEAT_ENABLE
 	TimerHeartbeat = (esp_timer_handle_t)0x16;
@@ -127,6 +151,13 @@ time_t test_time(time_t *tloc)
 	return g_fakes.fake_now;
 }
 
+int test_gettimeofday(struct timeval *tv, void *tz)
+{
+	(void)tz;
+	*tv = g_fakes.fake_tv;
+	return 0;
+}
+
 int64_t test_esp_timer_get_time(void)
 {
 	g_fakes.esp_timer_get_time_calls++;
@@ -135,9 +166,12 @@ int64_t test_esp_timer_get_time(void)
 
 esp_err_t test_esp_timer_start_once(esp_timer_handle_t timer, uint64_t timeout_us)
 {
+	if (g_fakes.start_once_calls < MAX_TIMER_STARTS)
+	{
+		g_fakes.start_once[g_fakes.start_once_calls].handle = timer;
+		g_fakes.start_once[g_fakes.start_once_calls].timeout_us = timeout_us;
+	}
 	g_fakes.start_once_calls++;
-	g_fakes.start_once_handle = timer;
-	g_fakes.start_once_period_us = timeout_us;
 	return ESP_OK;
 }
 
@@ -146,6 +180,14 @@ esp_err_t test_esp_timer_start_periodic(esp_timer_handle_t timer, uint64_t perio
 	g_fakes.start_periodic_calls++;
 	g_fakes.start_periodic_handle = timer;
 	g_fakes.start_periodic_period_us = period;
+	return ESP_OK;
+}
+
+esp_err_t test_esp_timer_stop(esp_timer_handle_t timer)
+{
+	g_fakes.stop_calls++;
+	if (timer == g_fakes.active_timer_handle)
+		g_fakes.active_timer_handle = NULL;
 	return ESP_OK;
 }
 
@@ -208,6 +250,34 @@ esp_err_t test_esp_wifi_get_mac(wifi_interface_t ifx, uint8_t mac[6])
 	return ESP_OK;
 }
 
+bool test_sntp_restart(void)
+{
+	g_fakes.sntp_restart_calls++;
+	return true;
+}
+
+// Last timeout a one-shot timer was started with, or 0 if it wasn't started.
+static uint64_t started_once_us(esp_timer_handle_t timer)
+{
+	uint64_t found = 0;
+	int n = (g_fakes.start_once_calls < MAX_TIMER_STARTS) ? g_fakes.start_once_calls : MAX_TIMER_STARTS;
+	for (int i = 0; i < n; i++)
+	{
+		if (g_fakes.start_once[i].handle == timer)
+			found = g_fakes.start_once[i].timeout_us;
+	}
+	return found;
+}
+
+static void set_system_time(time_t sec, suseconds_t usec)
+{
+	g_fakes.fake_tv.tv_sec = sec;
+	g_fakes.fake_tv.tv_usec = usec;
+}
+
+// 2026-01-01 00:00:00 UTC, the start of a minute
+#define MINUTE0 ((time_t)1767225600)
+
 static int decode_minute(const uint8_t *signal)
 {
 	int bits = (signal[1] << 6) | (signal[2] << 5) | (signal[3] << 4) | (signal[5] << 3) |
@@ -246,15 +316,13 @@ static int decode_year_2digit(const uint8_t *signal)
 	return (tens * 10) + ones;
 }
 
-TEST_CASE("SetupWWVBArray encodes next minute across year rollover", "[main][frame]")
+TEST_CASE("BuildWWVBFrame encodes the given minute across year rollover", "[main][frame]")
 {
 	reset_test_fakes();
 	uint8_t signal[60] = {0};
 
-	g_fakes.fake_now = (time_t)1767225570; // 2025-12-31 23:59:30 UTC
-	SetupWWVBArray(signal);
+	BuildWWVBFrame(MINUTE0, signal); // 2026-01-01 00:00 UTC
 
-	TEST_ASSERT_EQUAL_INT(1, g_fakes.time_calls);
 	TEST_ASSERT_EQUAL_INT(0, decode_minute(signal));
 	TEST_ASSERT_EQUAL_INT(0, decode_hour(signal));
 	TEST_ASSERT_EQUAL_INT(1, decode_day_of_year(signal));
@@ -263,13 +331,12 @@ TEST_CASE("SetupWWVBArray encodes next minute across year rollover", "[main][fra
 	TEST_ASSERT_EQUAL_UINT8(0, signal[58]);
 }
 
-TEST_CASE("SetupWWVBArray encodes leap-day rollover correctly", "[main][frame]")
+TEST_CASE("BuildWWVBFrame encodes leap-day rollover correctly", "[main][frame]")
 {
 	reset_test_fakes();
 	uint8_t signal[60] = {0};
 
-	g_fakes.fake_now = (time_t)1709164770; // 2024-02-28 23:59:30 UTC
-	SetupWWVBArray(signal);
+	BuildWWVBFrame((time_t)1709164800, signal); // 2024-02-29 00:00 UTC
 
 	TEST_ASSERT_EQUAL_INT(0, decode_minute(signal));
 	TEST_ASSERT_EQUAL_INT(0, decode_hour(signal));
@@ -278,13 +345,12 @@ TEST_CASE("SetupWWVBArray encodes leap-day rollover correctly", "[main][frame]")
 	TEST_ASSERT_EQUAL_UINT8(1, signal[55]);
 }
 
-TEST_CASE("SetupWWVBArray encodes non-leap Feb rollover correctly", "[main][frame]")
+TEST_CASE("BuildWWVBFrame encodes non-leap Feb rollover correctly", "[main][frame]")
 {
 	reset_test_fakes();
 	uint8_t signal[60] = {0};
 
-	g_fakes.fake_now = (time_t)1740787170; // 2025-02-28 23:59:30 UTC
-	SetupWWVBArray(signal);
+	BuildWWVBFrame((time_t)1740787200, signal); // 2025-03-01 00:00 UTC
 
 	TEST_ASSERT_EQUAL_INT(0, decode_minute(signal));
 	TEST_ASSERT_EQUAL_INT(0, decode_hour(signal));
@@ -293,81 +359,137 @@ TEST_CASE("SetupWWVBArray encodes non-leap Feb rollover correctly", "[main][fram
 	TEST_ASSERT_EQUAL_UINT8(0, signal[55]);
 }
 
-TEST_CASE("TimerSecond_ISR schedules 200ms timer for symbol 0", "[main][isr]")
+// Tick at second `s` of MINUTE0's minute, with that minute's frame already active.
+static void tick_in_current_minute(int s, uint8_t symbol)
 {
 	reset_test_fakes();
-	g_fakes.fake_now_us = 1000000;
-	slot = 5;
-	activeWWVBBuffer[5] = 0;
+	activeFrameMinute = MINUTE0;
+	activeWWVBBuffer[s] = symbol;
+	set_system_time(MINUTE0 + s, 150);
+	TimerSecond_ISR(NULL);
+}
+
+TEST_CASE("TimerSecond_ISR reduces carrier for 200 ms on symbol 0", "[main][isr]")
+{
+	tick_in_current_minute(5, 0);
+
+	TEST_ASSERT_EQUAL_UINT8(5, slot);
+	TEST_ASSERT_EQUAL_UINT32(0, g_fakes.ledc_last_duty);
+	TEST_ASSERT_EQUAL_UINT32(200000UL, (uint32_t)started_once_us(TimerCarrierRestore));
+}
+
+TEST_CASE("TimerSecond_ISR reduces carrier for 500 ms on symbol 1", "[main][isr]")
+{
+	tick_in_current_minute(8, 1);
+
+	TEST_ASSERT_EQUAL_UINT8(8, slot);
+	TEST_ASSERT_EQUAL_UINT32(0, g_fakes.ledc_last_duty);
+	TEST_ASSERT_EQUAL_UINT32(500000UL, (uint32_t)started_once_us(TimerCarrierRestore));
+}
+
+TEST_CASE("TimerSecond_ISR reduces carrier for 800 ms on a marker", "[main][isr]")
+{
+	tick_in_current_minute(9, 2);
+
+	TEST_ASSERT_EQUAL_UINT8(9, slot);
+	TEST_ASSERT_EQUAL_UINT32(0, g_fakes.ledc_last_duty);
+	TEST_ASSERT_EQUAL_UINT32(800000UL, (uint32_t)started_once_us(TimerCarrierRestore));
+}
+
+TEST_CASE("TimerSecond_ISR stops a still-running restore timer before restarting it", "[main][isr]")
+{
+	reset_test_fakes();
+	activeFrameMinute = MINUTE0;
+	g_fakes.active_timer_handle = TimerCarrierRestore;
+	set_system_time(MINUTE0 + 5, 150);
 
 	TimerSecond_ISR(NULL);
 
-	TEST_ASSERT_EQUAL_INT(1, g_fakes.start_once_calls);
-	TEST_ASSERT_EQUAL_PTR(TimerBit0, g_fakes.start_once_handle);
-	TEST_ASSERT_EQUAL_UINT32(200000UL, (uint32_t)g_fakes.start_once_period_us);
-	TEST_ASSERT_EQUAL_UINT32(0, g_fakes.ledc_last_duty);
+	TEST_ASSERT_EQUAL_INT(1, g_fakes.stop_calls);
+	TEST_ASSERT_EQUAL_UINT32(200000UL, (uint32_t)started_once_us(TimerCarrierRestore));
 }
 
-TEST_CASE("TimerSecond_ISR schedules 500ms timer for symbol 1", "[main][isr]")
+TEST_CASE("TimerSecond_ISR re-arms for the next whole second of system time", "[main][isr]")
+{
+	// Fired 150 us late: next tick in 999,850 us
+	tick_in_current_minute(5, 0);
+	TEST_ASSERT_EQUAL_UINT32(999850UL, (uint32_t)started_once_us(TimerSecond));
+	TEST_ASSERT_EQUAL_INT32(150, (int32_t)runtime_metrics.last_tick_offset_us);
+
+	// Fired 3 ms early (system time stepped forward): still second 6, next tick in 1,003,000 us
+	reset_test_fakes();
+	activeFrameMinute = MINUTE0;
+	set_system_time(MINUTE0 + 5, 997000);
+	TimerSecond_ISR(NULL);
+	TEST_ASSERT_EQUAL_UINT8(6, slot);
+	TEST_ASSERT_EQUAL_UINT32(1003000UL, (uint32_t)started_once_us(TimerSecond));
+	TEST_ASSERT_EQUAL_INT32(-3000, (int32_t)runtime_metrics.last_tick_offset_us);
+}
+
+TEST_CASE("TimerSecond_ISR tick a few ms early at the minute boundary encodes the new minute", "[main][isr][frame]")
 {
 	reset_test_fakes();
-	g_fakes.fake_now_us = 2000000;
-	slot = 8;
-	activeWWVBBuffer[8] = 1;
+	activeFrameMinute = MINUTE0 - 60;          // still holding the previous minute's frame
+	set_system_time(MINUTE0 + 59, 997000);     // 3 ms before 00:01:00
 
 	TimerSecond_ISR(NULL);
 
-	TEST_ASSERT_EQUAL_INT(1, g_fakes.start_once_calls);
-	TEST_ASSERT_EQUAL_PTR(TimerBit1, g_fakes.start_once_handle);
-	TEST_ASSERT_EQUAL_UINT32(500000UL, (uint32_t)g_fakes.start_once_period_us);
-	TEST_ASSERT_EQUAL_UINT32(0, g_fakes.ledc_last_duty);
+	TEST_ASSERT_EQUAL_UINT8(0, slot);
+	TEST_ASSERT_TRUE(activeFrameMinute == MINUTE0 + 60);
+	TEST_ASSERT_EQUAL_INT(1, decode_minute(activeWWVBBuffer));
+	TEST_ASSERT_EQUAL_UINT8(2, activeWWVBBuffer[0]);
+	TEST_ASSERT_EQUAL_UINT32(800000UL, (uint32_t)started_once_us(TimerCarrierRestore));
+	TEST_ASSERT_EQUAL_UINT32(1, runtime_metrics.frames_rebuilt);
 }
 
-TEST_CASE("TimerSecond_ISR schedules 800ms timer for marker", "[main][isr]")
+TEST_CASE("TimerSecond_ISR swaps in the staged frame at the minute boundary", "[main][isr]")
 {
 	reset_test_fakes();
-	g_fakes.fake_now_us = 3000000;
-	slot = 9;
-	activeWWVBBuffer[9] = 2;
-
-	TimerSecond_ISR(NULL);
-
-	TEST_ASSERT_EQUAL_INT(1, g_fakes.start_once_calls);
-	TEST_ASSERT_EQUAL_PTR(TimerBitMarker, g_fakes.start_once_handle);
-	TEST_ASSERT_EQUAL_UINT32(800000UL, (uint32_t)g_fakes.start_once_period_us);
-	TEST_ASSERT_EQUAL_UINT32(0, g_fakes.ledc_last_duty);
-}
-
-TEST_CASE("TimerSecond_ISR swaps buffers only at minute boundary", "[main][isr]")
-{
-	reset_test_fakes();
-	g_fakes.fake_now_us = 61000000;
-
 	uint8_t *old_active = activeWWVBBuffer;
 	uint8_t *old_staging = stagingWWVBBuffer;
+	activeFrameMinute = MINUTE0 - 60;
+	stagingFrameMinute = MINUTE0;
 	stagingFrameReady = true;
-	slot = 0;
-	/* frameBuilderTaskHandle stays NULL so xTaskNotifyGive is not called */
-	activeWWVBBuffer[0] = 0;
+	set_system_time(MINUTE0, 100);
 
 	TimerSecond_ISR(NULL);
 
 	TEST_ASSERT_EQUAL_PTR(old_staging, activeWWVBBuffer);
 	TEST_ASSERT_EQUAL_PTR(old_active, stagingWWVBBuffer);
+	TEST_ASSERT_TRUE(activeFrameMinute == MINUTE0);
 	TEST_ASSERT_FALSE(stagingFrameReady);
 	TEST_ASSERT_EQUAL_UINT32(1, runtime_metrics.frames_swapped);
+	TEST_ASSERT_EQUAL_UINT32(0, runtime_metrics.frames_rebuilt);
 }
 
-TEST_CASE("TimerSecond_ISR does not swap buffers away from slot zero", "[main][isr]")
+TEST_CASE("TimerSecond_ISR rebuilds rather than swap in a staged frame for another minute", "[main][isr]")
 {
 	reset_test_fakes();
-	g_fakes.fake_now_us = 71000000;
+	uint8_t *old_active = activeWWVBBuffer;
+	activeFrameMinute = MINUTE0 - 60;
+	stagingFrameMinute = MINUTE0 + 60; // e.g. built before system time was stepped back
+	stagingFrameReady = true;
+	set_system_time(MINUTE0, 100);
 
+	TimerSecond_ISR(NULL);
+
+	TEST_ASSERT_EQUAL_PTR(old_active, activeWWVBBuffer);
+	TEST_ASSERT_TRUE(activeFrameMinute == MINUTE0);
+	TEST_ASSERT_EQUAL_INT(0, decode_minute(activeWWVBBuffer));
+	TEST_ASSERT_TRUE(stagingFrameReady);
+	TEST_ASSERT_EQUAL_UINT32(0, runtime_metrics.frames_swapped);
+	TEST_ASSERT_EQUAL_UINT32(1, runtime_metrics.frames_rebuilt);
+}
+
+TEST_CASE("TimerSecond_ISR leaves the frame alone mid-minute", "[main][isr]")
+{
+	reset_test_fakes();
 	uint8_t *old_active = activeWWVBBuffer;
 	uint8_t *old_staging = stagingWWVBBuffer;
+	activeFrameMinute = MINUTE0;
+	stagingFrameMinute = MINUTE0 + 60;
 	stagingFrameReady = true;
-	slot = 1;
-	activeWWVBBuffer[1] = 0;
+	set_system_time(MINUTE0 + 1, 100);
 
 	TimerSecond_ISR(NULL);
 
@@ -375,19 +497,120 @@ TEST_CASE("TimerSecond_ISR does not swap buffers away from slot zero", "[main][i
 	TEST_ASSERT_EQUAL_PTR(old_staging, stagingWWVBBuffer);
 	TEST_ASSERT_TRUE(stagingFrameReady);
 	TEST_ASSERT_EQUAL_UINT32(0, runtime_metrics.frames_swapped);
+	TEST_ASSERT_EQUAL_UINT32(0, runtime_metrics.frames_rebuilt);
 }
 
-TEST_CASE("TimerSecond_ISR wraps slot and triggers health path at end of frame", "[main][isr]")
+TEST_CASE("TimerSecond_ISR asks for the next minute's frame once, from slot 30", "[main][isr]")
 {
 	reset_test_fakes();
-	g_fakes.fake_now_us = 5000000;
-	slot = 59;
-	activeWWVBBuffer[59] = 2;
+	frameBuilderTaskHandle = (TaskHandle_t)0x20;
+	activeFrameMinute = MINUTE0;
+
+	set_system_time(MINUTE0 + 29, 100);
+	TimerSecond_ISR(NULL);
+	TEST_ASSERT_EQUAL_INT(0, g_fakes.notify_calls);
+
+	set_system_time(MINUTE0 + 30, 100);
+	TimerSecond_ISR(NULL);
+	TEST_ASSERT_EQUAL_INT(1, g_fakes.notify_calls);
+	TEST_ASSERT_TRUE(builderTargetMinute == MINUTE0 + 60);
+
+	set_system_time(MINUTE0 + 31, 100);
+	TimerSecond_ISR(NULL);
+	TEST_ASSERT_EQUAL_INT(1, g_fakes.notify_calls);
+}
+
+TEST_CASE("TimerSecond_ISR asks for the next frame at once when starting after slot 30", "[main][isr]")
+{
+	reset_test_fakes();
+	frameBuilderTaskHandle = (TaskHandle_t)0x20;
+	set_system_time(MINUTE0 + 45, 100); // first tick after start-up, no frame yet
 
 	TimerSecond_ISR(NULL);
 
-	TEST_ASSERT_EQUAL_UINT8(0, slot);
+	TEST_ASSERT_TRUE(activeFrameMinute == MINUTE0);
+	TEST_ASSERT_EQUAL_INT(1, g_fakes.notify_calls);
+	TEST_ASSERT_TRUE(builderTargetMinute == MINUTE0 + 60);
+}
+
+TEST_CASE("TimerSecond_ISR ignores a duplicate tick for a second already sent", "[main][isr]")
+{
+	reset_test_fakes();
+	activeFrameMinute = MINUTE0;
+	lastTransmittedSecond = MINUTE0 + 10;
+	set_system_time(MINUTE0 + 10, 400000); // system time stepped back 0.6 s
+
+	TimerSecond_ISR(NULL);
+
+	TEST_ASSERT_EQUAL_INT(0, g_fakes.ledc_set_duty_calls);
+	TEST_ASSERT_EQUAL_UINT32(0, (uint32_t)started_once_us(TimerCarrierRestore));
+	TEST_ASSERT_EQUAL_UINT32(600000UL, (uint32_t)started_once_us(TimerSecond));
+	TEST_ASSERT_EQUAL_UINT32(1, runtime_metrics.duplicate_ticks);
+}
+
+TEST_CASE("TimerSecond_ISR runs the health check after slot 59", "[main][isr]")
+{
+	reset_test_fakes();
+	activeFrameMinute = MINUTE0;
+	g_fakes.fake_now_us = 5000000;
+	set_system_time(MINUTE0 + 59, 100);
+
+	TimerSecond_ISR(NULL);
+
+	TEST_ASSERT_EQUAL_UINT8(59, slot);
 	TEST_ASSERT_EQUAL_UINT32(5, (uint32_t)runtime_metrics.uptime_sec);
+}
+
+TEST_CASE("SNTP_callback first sync starts the tick at the next whole second", "[main][sntp]")
+{
+	reset_test_fakes();
+	struct timeval tv = {.tv_sec = MINUTE0 + 25, .tv_usec = 250000};
+
+	SNTP_callback(&tv);
+
+	TEST_ASSERT_TRUE(transmissionStarted);
+	TEST_ASSERT_EQUAL_UINT32(750000UL, (uint32_t)started_once_us(TimerSecond));
+	TEST_ASSERT_EQUAL_UINT32(WWVB_DUTY_FULL, g_fakes.ledc_last_duty);
+	TEST_ASSERT_EQUAL_INT(1, g_fakes.sntp_restart_calls);
+	TEST_ASSERT_EQUAL_UINT32(1, runtime_metrics.sntp_syncs);
+}
+
+TEST_CASE("SNTP_callback resync mid-minute does not change the slot sequence", "[main][sntp]")
+{
+	reset_test_fakes();
+	transmissionStarted = true;
+	activeFrameMinute = MINUTE0;
+	uint8_t *old_active = activeWWVBBuffer;
+	uint8_t *old_staging = stagingWWVBBuffer;
+
+	// Tick for second 25, 150 us late
+	g_fakes.fake_now_us = 100000000;
+	set_system_time(MINUTE0 + 25, 150);
+	TimerSecond_ISR(NULL);
+	TEST_ASSERT_EQUAL_UINT8(25, slot);
+
+	// 0.4 s later, SNTP finds the clock 9.85 ms slow and steps it forward
+	int calls_before = g_fakes.start_once_calls;
+	int duty_calls_before = g_fakes.ledc_set_duty_calls;
+	g_fakes.fake_now_us = 100400000;
+	struct timeval synced = {.tv_sec = MINUTE0 + 25, .tv_usec = 410000};
+	SNTP_callback(&synced);
+
+	TEST_ASSERT_EQUAL_INT(calls_before, g_fakes.start_once_calls);
+	TEST_ASSERT_EQUAL_INT(duty_calls_before, g_fakes.ledc_set_duty_calls);
+	TEST_ASSERT_EQUAL_PTR(old_active, activeWWVBBuffer);
+	TEST_ASSERT_EQUAL_PTR(old_staging, stagingWWVBBuffer);
+	TEST_ASSERT_EQUAL_INT(0, g_fakes.sntp_restart_calls);
+	TEST_ASSERT_EQUAL_INT32(9850, (int32_t)runtime_metrics.last_sntp_step_us);
+
+	// The already-armed tick now fires 9.85 ms late by the corrected clock: still second 26
+	set_system_time(MINUTE0 + 26, 9850);
+	TimerSecond_ISR(NULL);
+	TEST_ASSERT_EQUAL_UINT8(26, slot);
+	TEST_ASSERT_TRUE(activeFrameMinute == MINUTE0);
+	TEST_ASSERT_EQUAL_UINT32(0, runtime_metrics.frames_rebuilt);
+	// ...and re-arms onto the corrected second
+	TEST_ASSERT_EQUAL_UINT32(990150UL, (uint32_t)started_once_us(TimerSecond));
 }
 
 TEST_CASE("calculateDSTDays supports multiple years", "[main][dst]")
@@ -434,16 +657,14 @@ TEST_CASE("isDstAtStartOfUtcDay uses previous UTC day, rolling back over the yea
 	TEST_ASSERT_FALSE(isDstAtStartOfUtcDay(2025, 1));
 }
 
-// Frames are built for the minute after fake_now, so 12:00:00 UTC lands mid-day.
+// Build the frame for the minute after `when`, so 12:00:00 UTC lands mid-day.
 static void build_frame_at(time_t when, uint8_t *signal)
 {
 	reset_test_fakes();
-	memset(signal, 0, 60);
-	g_fakes.fake_now = when;
-	SetupWWVBArray(signal);
+	BuildWWVBFrame(when - (when % 60) + 60, signal);
 }
 
-TEST_CASE("SetupWWVBArray DST bits across the 2026 DST start", "[main][frame][dst]")
+TEST_CASE("BuildWWVBFrame DST bits across the 2026 DST start", "[main][frame][dst]")
 {
 	uint8_t signal[60];
 
@@ -463,7 +684,7 @@ TEST_CASE("SetupWWVBArray DST bits across the 2026 DST start", "[main][frame][ds
 	TEST_ASSERT_EQUAL_UINT8(1, signal[58]);
 }
 
-TEST_CASE("SetupWWVBArray DST bits across the 2026 DST end", "[main][frame][dst]")
+TEST_CASE("BuildWWVBFrame DST bits across the 2026 DST end", "[main][frame][dst]")
 {
 	uint8_t signal[60];
 
@@ -549,4 +770,3 @@ TEST_CASE("wifi_event_handler GOT_IP updates state and counters", "[main][wifi]"
 	wifi_event_handler(NULL, IP_EVENT, IP_EVENT_STA_GOT_IP, &got_ip);
 	TEST_ASSERT_EQUAL_UINT32(1, runtime_metrics.wifi_reconnects);
 }
-

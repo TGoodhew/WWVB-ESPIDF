@@ -19,6 +19,9 @@
 
 #include <stdio.h>
 #include <inttypes.h>
+#include <string.h>
+#include <time.h>
+#include <sys/time.h>
 #include "sdkconfig.h"
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -65,7 +68,7 @@
 void TimerSignalReenable_ISR(void *param);
 void ZeroCarrier();
 void TimerSecond_ISR(void *param);
-void TimerMinuteAlign_ISR(void *param);
+void TransmitSecond(time_t second);
 void TimerSyncWait_ISR(void *param);
 #if CONFIG_WWVB_STATUS_HEARTBEAT_ENABLE
 void TimerHeartbeat_ISR(void *param);
@@ -74,7 +77,9 @@ void FrameBuilderTask(void *param);
 void SetupWiFi();
 void SetupSNTP();
 void SetupTimers();
-void SetupWWVBArray(uint8_t *signal);
+void BuildWWVBFrame(time_t minuteStart, uint8_t *signal);
+static time_t NearestSecond(const struct timeval *tv);
+static int64_t UsecUntilSecond(const struct timeval *now, time_t second);
 void calculateDSTDays(int year, int *startDay, int *endDay);
 bool isDaylightSavingTime(int year, int daysPassed);
 bool isDstAtStartOfUtcDay(int year, int dayOfYear);
@@ -99,9 +104,22 @@ uint8_t WWVBBufferA[60] = {0};
 uint8_t WWVBBufferB[60] = {0};
 uint8_t *activeWWVBBuffer = WWVBBufferA;
 uint8_t *stagingWWVBBuffer = WWVBBufferB;
+// UTC start (seconds since the epoch) of the minute each buffer encodes, or -1 if it holds no frame.
+volatile time_t activeFrameMinute = -1;
+volatile time_t stagingFrameMinute = -1;
+// Minute the frame builder task should build next (set by the second tick before notifying it).
+volatile time_t builderTargetMinute = -1;
+// Slot (second of the minute) last transmitted, derived from system time rather than counted.
 volatile uint8_t slot = 0;
+// Last second transmitted, so a duplicate tick after a clock step is ignored.
+volatile time_t lastTransmittedSecond = -1;
 volatile bool stagingFrameReady = false;
+// Set by the first SNTP sync. Later syncs only correct system time; the ticks follow it.
+volatile bool transmissionStarted = false;
 TaskHandle_t frameBuilderTaskHandle = NULL;
+
+// Slot at which the frame builder is asked to build the next minute's frame.
+#define WWVB_BUILD_NEXT_FRAME_SLOT 30
 
 // WiFi Provisioning
 bool is_provisioned = false;
@@ -135,20 +153,22 @@ typedef struct
     int64_t max_second_jitter_us;
     int64_t last_minute_period_us;
     int64_t max_minute_drift_us;
+    int64_t last_tick_offset_us;   // tick time minus the whole second it was meant for (system time)
+    int64_t max_tick_offset_us;    // largest absolute tick offset seen
+    int64_t last_sntp_step_us;     // how far the last SNTP resync moved system time
+    uint32_t frames_rebuilt;       // frames built at the tick because no matching staged frame was ready
+    uint32_t duplicate_ticks;      // ticks skipped because their second was already transmitted
 } runtime_metrics_t;
 
 // WiFi state machine
 static wifi_state_t wifi_state = WIFI_STATE_DISCONNECTED;
 static runtime_metrics_t runtime_metrics = {0};
 
-// // Bit & Marker timers
-esp_timer_handle_t TimerBit0 = NULL;
-esp_timer_handle_t TimerBit1 = NULL;
-esp_timer_handle_t TimerBitMarker = NULL;
+// Restores full carrier 200, 500 or 800 ms into each second
+esp_timer_handle_t TimerCarrierRestore = NULL;
 
-// // One Second timer
+// Second tick: a one-shot re-armed every second for the next whole second of system time
 esp_timer_handle_t TimerSecond = NULL;
-esp_timer_handle_t TimerMinuteAlign = NULL;
 esp_timer_handle_t TimerSyncWait = NULL;
 #if CONFIG_WWVB_STATUS_HEARTBEAT_ENABLE
 esp_timer_handle_t TimerHeartbeat = NULL;
@@ -254,22 +274,35 @@ void SetupSNTP()
     }
 }
 
+// System time and esp_timer time at the last second tick, used to measure how far an SNTP resync
+// moves system time.
+static int64_t lastTickSystemUs = 0;
+static int64_t lastTickTimerUs = 0;
+
 void SNTP_callback (struct timeval *tv)
 {
-    ESP_LOGI("SNTP", "SNTP Syncronized");
-
     runtime_metrics.sntp_syncs++;
     runtime_metrics.last_sync_time_ms = esp_timer_get_time() / 1000;
 
-    // Build initial synchronized frames before enabling transmission.
-    SetupWWVBArray(activeWWVBBuffer);
-    SetupWWVBArray(stagingWWVBBuffer);
-    runtime_metrics.frames_generated += 2;
-    runtime_metrics.last_frame_generated_ms = esp_timer_get_time() / 1000;
-    stagingFrameReady = true;
+    if (transmissionStarted)
+    {
+        // A later resync only corrects system time. The second tick re-arms from system time every
+        // second and the slot is derived from it, so transmission follows the correction without
+        // the timers or frame buffers being touched here.
+        int64_t synced_us = (int64_t)tv->tv_sec * 1000000LL + (int64_t)tv->tv_usec;
+        int64_t predicted_us = lastTickSystemUs + (esp_timer_get_time() - lastTickTimerUs);
+        runtime_metrics.last_sntp_step_us = synced_us - predicted_us;
+        ESP_LOGI("SNTP", "SNTP resync moved system time by %+lld us", runtime_metrics.last_sntp_step_us);
+        return;
+    }
 
-    // Start first transmission on the next UTC minute boundary.
-    slot = 0;
+    ESP_LOGI("SNTP", "SNTP Syncronized");
+    transmissionStarted = true;
+
+    // lwIP skips round-trip compensation when the clock is decades out, as it is at the first sync
+    // (system time starts in 1970), so this first time is late by the one-way network delay. Ask
+    // for a second sync now, which is compensated, instead of waiting for the hourly one.
+    esp_sntp_restart();
 
     if (esp_timer_is_active(TimerSyncWait))
         ESP_ERROR_CHECK(esp_timer_stop(TimerSyncWait));
@@ -279,29 +312,14 @@ void SNTP_callback (struct timeval *tv)
     ESP_ERROR_CHECK(esp_timer_start_periodic(TimerHeartbeat, status_heartbeat_period_us));
 #endif
 
+    // Full carrier until the first tick. Transmission starts at the next whole second, mid-minute
+    // if need be; the tick builds the current minute's frame and picks the slot from the time.
     ESP_ERROR_CHECK(ledc_set_duty(ledc_channel.speed_mode, ledc_channel.channel, WWVB_DUTY_FULL));
     ESP_ERROR_CHECK(ledc_update_duty(ledc_channel.speed_mode, ledc_channel.channel));
 
-    // Use callback timestamp to align first bit to exact minute boundary.
-    int64_t sec_in_minute = (int64_t)(tv->tv_sec % 60);
-    if (sec_in_minute < 0)
-        sec_in_minute += 60;
-
-    int64_t usec_past_minute = sec_in_minute * 1000000LL + (int64_t)tv->tv_usec;
-    int64_t usec_to_next_minute = (60000000LL - usec_past_minute) % 60000000LL;
-
-    if (usec_to_next_minute == 0)
-    {
-        if (!esp_timer_is_active(TimerSecond))
-            ESP_ERROR_CHECK(esp_timer_start_periodic(TimerSecond, 1000000)); // 1 second
-    }
-    else
-    {
-        int64_t wait_sec = usec_to_next_minute / 1000000LL;
-        int64_t wait_msec = (usec_to_next_minute % 1000000LL) / 1000LL;
-        ESP_LOGI("SNTP", "First WWVB frame starts at next minute boundary in %lld.%03lld s", wait_sec, wait_msec);
-        ESP_ERROR_CHECK(esp_timer_start_once(TimerMinuteAlign, usec_to_next_minute));
-    }
+    int64_t first_tick_us = UsecUntilSecond(tv, tv->tv_sec + 1);
+    ESP_LOGI("SNTP", "WWVB transmission starts in %lld ms", first_tick_us / 1000);
+    ESP_ERROR_CHECK(esp_timer_start_once(TimerSecond, first_tick_us));
 }
 
 void SetupWiFi()
@@ -502,17 +520,15 @@ void LogCurrentTime()
              dstEndDay);
 }
 
-void SetupWWVBArray(uint8_t *signal)
+// Build the complete frame transmitted during the UTC minute that starts at minuteStart
+// (seconds since the epoch, a multiple of 60). The minute is explicit, so the result doesn't
+// depend on when the builder happens to run.
+void BuildWWVBFrame(time_t minuteStart, uint8_t *signal)
 {
-    time_t rawtime;
     struct tm utcTime;
+    gmtime_r(&minuteStart, &utcTime);
 
-    time(&rawtime);
-    // Frame builder runs one minute ahead so the swapped-in frame matches the next minute boundary.
-    rawtime += 60;
-    gmtime_r(&rawtime, &utcTime);
-
-    // Build a complete one-minute frame for the given UTC minute.
+    memset(signal, 0, 60);
     encodeYear(utcTime.tm_year + 1900, signal);
     encodeDayOfYear(utcTime.tm_yday + 1, signal);
     encodeHour(utcTime.tm_hour, signal);
@@ -530,41 +546,23 @@ void SetupWWVBArray(uint8_t *signal)
 
 void SetupTimers()
 {
-    // Setup 1 second timer
+    // Second tick (one-shot, re-armed by each tick for the next whole second)
     const esp_timer_create_args_t timer_second_config = {
         .callback = &TimerSecond_ISR,
-        .name = "One Second Timer"};
+        .name = "Second Tick"};
     ESP_ERROR_CHECK(esp_timer_create(&timer_second_config, &TimerSecond));
 
-    // Setup Bit 0 timer
-    const esp_timer_create_args_t timer_bit0_config = {
+    // Carrier restore (one-shot, 200/500/800 ms into each second)
+    const esp_timer_create_args_t timer_restore_config = {
         .callback = &TimerSignalReenable_ISR,
-        .name = "Bit 0 Timer"};
-    ESP_ERROR_CHECK(esp_timer_create(&timer_bit0_config, &TimerBit0));
-            
-    // Setup Bit 1 timer
-    const esp_timer_create_args_t timer_bit1_config = {
-        .callback = &TimerSignalReenable_ISR,
-        .name = "Bit 1 Timer"};
-    ESP_ERROR_CHECK(esp_timer_create(&timer_bit1_config, &TimerBit1));
-
-    // Setup Bit Marker timer
-    const esp_timer_create_args_t timer_bitmarker_config = {
-        .callback = &TimerSignalReenable_ISR,
-        .name = "Bit Marker Timer"};
-    ESP_ERROR_CHECK(esp_timer_create(&timer_bitmarker_config, &TimerBitMarker));
+        .name = "Carrier Restore"};
+    ESP_ERROR_CHECK(esp_timer_create(&timer_restore_config, &TimerCarrierRestore));
 
     // Setup timer to blink red LED at 8 Hz while waiting for SNTP sync
     const esp_timer_create_args_t timer_wait_sync_config = {
         .callback = &TimerSyncWait_ISR,
         .name = "Wait Sync Timer"};
     ESP_ERROR_CHECK(esp_timer_create(&timer_wait_sync_config, &TimerSyncWait));
-
-    // Setup one-shot timer to align first transmission to UTC minute boundary.
-    const esp_timer_create_args_t timer_minute_align_config = {
-        .callback = &TimerMinuteAlign_ISR,
-        .name = "Minute Align Timer"};
-    ESP_ERROR_CHECK(esp_timer_create(&timer_minute_align_config, &TimerMinuteAlign));
 
 #if CONFIG_WWVB_STATUS_HEARTBEAT_ENABLE
     // Setup periodic heartbeat LED timer
@@ -573,15 +571,6 @@ void SetupTimers()
         .name = "Heartbeat Timer"};
     ESP_ERROR_CHECK(esp_timer_create(&timer_heartbeat_config, &TimerHeartbeat));
 #endif
-}
-
-void TimerMinuteAlign_ISR(void *param)
-{
-    (void)param;
-    slot = 0;
-
-    if (!esp_timer_is_active(TimerSecond))
-        ESP_ERROR_CHECK(esp_timer_start_periodic(TimerSecond, 1000000)); // 1 second
 }
 
 void TimerSyncWait_ISR(void *param)
@@ -602,20 +591,59 @@ void TimerHeartbeat_ISR(void *param)
 }
 #endif
 
-// All the bit/marker timers just reenable the 50%^ duty cycle of the 60KHz signal
+// Restores the 50% duty full carrier at the end of each symbol's reduced-carrier period
 void IRAM_ATTR TimerSignalReenable_ISR(void *param)
 {
     (void)param;
-    //analogWrite(A0, 127);
     ESP_ERROR_CHECK(ledc_set_duty(ledc_channel.speed_mode, ledc_channel.channel, WWVB_DUTY_FULL));
     ESP_ERROR_CHECK(ledc_update_duty(ledc_channel.speed_mode, ledc_channel.channel));
 }
 
+// The whole second nearest to tv. A tick that fires a little early or late still maps to the
+// second it was meant for.
+static time_t NearestSecond(const struct timeval *tv)
+{
+    return tv->tv_sec + ((tv->tv_usec >= 500000) ? 1 : 0);
+}
+
+// Microseconds from now until the start of the given whole second (negative if it has passed).
+static int64_t UsecUntilSecond(const struct timeval *now, time_t second)
+{
+    return ((int64_t)(second - now->tv_sec) * 1000000LL) - (int64_t)now->tv_usec;
+}
+
+// Second tick. Fires at each whole second of system time (UTC once SNTP has synchronized).
 void TimerSecond_ISR(void *param)
 {
     (void)param;
-  static int64_t last_minute_boundary_us = 0;
-  int64_t now_us = esp_timer_get_time();
+    static int64_t last_minute_boundary_us = 0;
+
+    struct timeval now;
+    gettimeofday(&now, NULL);
+    int64_t now_us = esp_timer_get_time();
+    time_t second = NearestSecond(&now);
+
+    // Re-arm for the next whole second before anything else, so the tick can never stop. The delay
+    // comes from system time every second, so the tick stays on the UTC second instead of drifting
+    // with the board crystal, and follows any correction an SNTP resync makes.
+    ESP_ERROR_CHECK(esp_timer_start_once(TimerSecond, (uint64_t)UsecUntilSecond(&now, second + 1)));
+
+    if (second == lastTransmittedSecond)
+    {
+        // System time stepped back after the timer was armed; this second has already been sent.
+        runtime_metrics.duplicate_ticks++;
+        return;
+    }
+
+    TransmitSecond(second);
+
+    int64_t tick_offset_us = ((int64_t)(now.tv_sec - second) * 1000000LL) + (int64_t)now.tv_usec;
+    int64_t abs_tick_offset_us = (tick_offset_us < 0) ? -tick_offset_us : tick_offset_us;
+    runtime_metrics.last_tick_offset_us = tick_offset_us;
+    if (abs_tick_offset_us > runtime_metrics.max_tick_offset_us)
+        runtime_metrics.max_tick_offset_us = abs_tick_offset_us;
+    lastTickSystemUs = ((int64_t)now.tv_sec * 1000000LL) + (int64_t)now.tv_usec;
+    lastTickTimerUs = now_us;
 
     if (runtime_metrics.last_second_tick_us != 0)
     {
@@ -642,77 +670,88 @@ void TimerSecond_ISR(void *param)
                 runtime_metrics.max_minute_drift_us = abs_minute_drift_us;
         }
         last_minute_boundary_us = now_us;
-
-            // Only touch transmit buffer pointers at the minute boundary.
-            if (stagingFrameReady)
-            {
-                    uint8_t *previousActive = activeWWVBBuffer;
-                    activeWWVBBuffer = stagingWWVBBuffer;
-                    stagingWWVBBuffer = previousActive;
-                    stagingFrameReady = false;
-                    runtime_metrics.frames_swapped++;
-            runtime_metrics.last_frame_swapped_ms = now_us / 1000;
-            }
-
-            if (frameBuilderTaskHandle != NULL)
-                    xTaskNotifyGive(frameBuilderTaskHandle);
     }
-  
-    switch (activeWWVBBuffer[slot])
-  {
-  case 0:
-  {
-      #ifdef WWVBDEBUG
-      printf("0");
-      #endif
+}
 
-      // 0 (0.2s reduced power)
-      ZeroCarrier();
+// Transmit the symbol for one whole second of UTC. The slot comes from the time itself, so the
+// frame stays in step with UTC whatever happened to the previous ticks.
+void TransmitSecond(time_t second)
+{
+    // Every symbol starts with reduced carrier, so drop it before any slower work.
+    ZeroCarrier();
 
-      // TimerBit0
-      ESP_ERROR_CHECK(esp_timer_start_once(TimerBit0, 200000)); // 0.2 second
+    uint8_t s = (uint8_t)(second % 60);
+    time_t minuteStart = second - s;
+    lastTransmittedSecond = second;
+    slot = s;
+
+    // The active buffer must hold this minute's frame. Normally the frame built at slot 30 of the
+    // previous minute is swapped in at slot 0. If there is none for this minute (the first second
+    // after start-up, or system time was stepped), build it now.
+    if (activeFrameMinute != minuteStart)
+    {
+        if (stagingFrameReady && stagingFrameMinute == minuteStart)
+        {
+            uint8_t *previousActive = activeWWVBBuffer;
+            activeWWVBBuffer = stagingWWVBBuffer;
+            stagingWWVBBuffer = previousActive;
+            activeFrameMinute = minuteStart;
+            stagingFrameReady = false;
+            runtime_metrics.frames_swapped++;
+            runtime_metrics.last_frame_swapped_ms = esp_timer_get_time() / 1000;
+        }
+        else
+        {
+            BuildWWVBFrame(minuteStart, activeWWVBBuffer);
+            activeFrameMinute = minuteStart;
+            runtime_metrics.frames_generated++;
+            runtime_metrics.frames_rebuilt++;
+            runtime_metrics.last_frame_generated_ms = esp_timer_get_time() / 1000;
+        }
     }
-  break;
-  case 1:
-  {
-      #ifdef WWVBDEBUG
-      printf("1");
-      #endif
 
-      // 1 (0.5s reduced power)
-      ZeroCarrier();
+    uint8_t symbol = activeWWVBBuffer[s];
+    uint64_t reduced_us;
+    switch (symbol)
+    {
+    case 2:
+        reduced_us = 800000; // Marker: 0.8 s reduced carrier
+        break;
+    case 1:
+        reduced_us = 500000; // 1: 0.5 s reduced carrier
+        break;
+    default:
+        reduced_us = 200000; // 0: 0.2 s reduced carrier
+        break;
+    }
 
-      // TimerBit1
-      ESP_ERROR_CHECK(esp_timer_start_once(TimerBit1, 500000)); // 0.5 second
+    // The restore timer has always fired by now on a normal 1 s tick. Stop it in case a clock
+    // step brought this tick early, rather than failing with ESP_ERR_INVALID_STATE.
+    if (esp_timer_is_active(TimerCarrierRestore))
+        ESP_ERROR_CHECK(esp_timer_stop(TimerCarrierRestore));
+    ESP_ERROR_CHECK(esp_timer_start_once(TimerCarrierRestore, reduced_us));
 
-  }
-  break;
-  case 2:
-  {
-      #ifdef WWVBDEBUG
-      printf("M");
-      #endif
+#ifdef WWVBDEBUG
+    printf("%c", (symbol == 2) ? 'M' : (char)('0' + symbol));
+#endif
 
-      // Marker (0.8s reduced power)
-      ZeroCarrier();
+    // Ask for next minute's frame from slot 30 on (or at once if transmission began after slot 30).
+    time_t nextMinute = minuteStart + 60;
+    if (s >= WWVB_BUILD_NEXT_FRAME_SLOT && builderTargetMinute != nextMinute)
+    {
+        builderTargetMinute = nextMinute;
+        if (frameBuilderTaskHandle != NULL)
+            xTaskNotifyGive(frameBuilderTaskHandle);
+    }
 
-      // TimerBitMarker
-      ESP_ERROR_CHECK(esp_timer_start_once(TimerBitMarker, 800000)); // 0.8 second
-  }
-  break;
-  }
-
-  slot++; // Advance data slot in minute data packet
-  if (slot == 60)
-  {
-      slot = 0; // Reset slot to 0 if at 60 seconds
-      #ifdef WWVBDEBUG
-      printf("\n");
-      LogCurrentTime();
-      #endif
-
-      HealthCheck_ISR();
-  }
+    if (s == 59)
+    {
+#ifdef WWVBDEBUG
+        printf("\n");
+        LogCurrentTime();
+#endif
+        HealthCheck_ISR();
+    }
 }
 
 void FrameBuilderTask(void *param)
@@ -722,7 +761,10 @@ void FrameBuilderTask(void *param)
     while (1)
     {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        SetupWWVBArray(stagingWWVBBuffer);
+        time_t target = builderTargetMinute;
+        stagingFrameReady = false;
+        BuildWWVBFrame(target, stagingWWVBBuffer);
+        stagingFrameMinute = target;
         runtime_metrics.frames_generated++;
         runtime_metrics.last_frame_generated_ms = esp_timer_get_time() / 1000;
         stagingFrameReady = true;
@@ -736,20 +778,25 @@ void HealthCheck_ISR()
     int64_t swap_age_ms = (runtime_metrics.last_frame_swapped_ms > 0) ? (now_ms - runtime_metrics.last_frame_swapped_ms) : -1;
 
     runtime_metrics.uptime_sec = esp_timer_get_time() / 1000000;
-    ESP_LOGI("HEALTH", "Up:%llu sec|Frm:gen=%lu sw=%lu genAge=%lldms swAge=%lldms|Tick:last=%lldus maxJit=%lldus|Min:last=%lldus maxDrift=%lldus|WiFi:dis=%lu con=%lu st=%d|SNTP:syn=%lu",
+    ESP_LOGI("HEALTH", "Up:%llu sec|Frm:gen=%lu sw=%lu rebuilt=%lu genAge=%lldms swAge=%lldms|Tick:last=%lldus maxJit=%lldus off=%lldus maxOff=%lldus dup=%lu|Min:last=%lldus maxDrift=%lldus|WiFi:dis=%lu con=%lu st=%d|SNTP:syn=%lu step=%lldus",
              runtime_metrics.uptime_sec,
              runtime_metrics.frames_generated,
              runtime_metrics.frames_swapped,
+             runtime_metrics.frames_rebuilt,
              gen_age_ms,
              swap_age_ms,
              runtime_metrics.last_second_period_us,
              runtime_metrics.max_second_jitter_us,
+             runtime_metrics.last_tick_offset_us,
+             runtime_metrics.max_tick_offset_us,
+             runtime_metrics.duplicate_ticks,
              runtime_metrics.last_minute_period_us,
              runtime_metrics.max_minute_drift_us,
              runtime_metrics.wifi_disconnects,
              runtime_metrics.wifi_reconnects,
              wifi_state,
-             runtime_metrics.sntp_syncs);
+             runtime_metrics.sntp_syncs,
+             runtime_metrics.last_sntp_step_us);
 }
 
 void ZeroCarrier()
