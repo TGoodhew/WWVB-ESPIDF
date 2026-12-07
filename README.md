@@ -46,7 +46,10 @@ Behavior currently implemented in code:
 - Marker `M`: carrier suppressed for `800 ms`
 - DUT1 slots `36, 37, 38, 40, 41, 42, 43` are always encoded as `0`
 - Leap second is always encoded as `false`
-- DST bits are driven from `calculateDSTDays()` and `isDaylightSavingTime()` in `main/main.c`
+- DST bits follow NIST SP 432: bit 57 is the DST status at the end of the frame's UTC day and
+  bit 58 the status at its start, so the US change days are sent as `10` (DST begins today) and
+  `01` (DST ends today). They are driven from `calculateDSTDays()`, `isDaylightSavingTime()` and
+  `isDstAtStartOfUtcDay()` in `main/main.c`
 
 ## Configuration
 

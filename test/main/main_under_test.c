@@ -421,6 +421,68 @@ TEST_CASE("isDaylightSavingTime matches start and end boundaries", "[main][dst]"
 	TEST_ASSERT_FALSE(isDaylightSavingTime(2026, 305));
 }
 
+TEST_CASE("isDstAtStartOfUtcDay uses previous UTC day, rolling back over the year", "[main][dst]")
+{
+	// 2026: DST starts on day 67 (8 Mar), ends on day 305 (1 Nov)
+	TEST_ASSERT_FALSE(isDstAtStartOfUtcDay(2026, 67));
+	TEST_ASSERT_TRUE(isDstAtStartOfUtcDay(2026, 68));
+	TEST_ASSERT_TRUE(isDstAtStartOfUtcDay(2026, 305));
+	TEST_ASSERT_FALSE(isDstAtStartOfUtcDay(2026, 306));
+
+	// 1 January looks at 31 December of the previous year (leap and non-leap)
+	TEST_ASSERT_FALSE(isDstAtStartOfUtcDay(2026, 1));
+	TEST_ASSERT_FALSE(isDstAtStartOfUtcDay(2025, 1));
+}
+
+// Frames are built for the minute after fake_now, so 12:00:00 UTC lands mid-day.
+static void build_frame_at(time_t when, uint8_t *signal)
+{
+	reset_test_fakes();
+	memset(signal, 0, 60);
+	g_fakes.fake_now = when;
+	SetupWWVBArray(signal);
+}
+
+TEST_CASE("SetupWWVBArray DST bits across the 2026 DST start", "[main][frame][dst]")
+{
+	uint8_t signal[60];
+
+	build_frame_at((time_t)1772884800, signal); // 2026-03-07 12:00 UTC, day before
+	TEST_ASSERT_EQUAL_INT(66, decode_day_of_year(signal));
+	TEST_ASSERT_EQUAL_UINT8(0, signal[57]);
+	TEST_ASSERT_EQUAL_UINT8(0, signal[58]);
+
+	build_frame_at((time_t)1772971200, signal); // 2026-03-08 12:00 UTC, DST begins today
+	TEST_ASSERT_EQUAL_INT(67, decode_day_of_year(signal));
+	TEST_ASSERT_EQUAL_UINT8(1, signal[57]);
+	TEST_ASSERT_EQUAL_UINT8(0, signal[58]);
+
+	build_frame_at((time_t)1773057600, signal); // 2026-03-09 12:00 UTC, DST in effect
+	TEST_ASSERT_EQUAL_INT(68, decode_day_of_year(signal));
+	TEST_ASSERT_EQUAL_UINT8(1, signal[57]);
+	TEST_ASSERT_EQUAL_UINT8(1, signal[58]);
+}
+
+TEST_CASE("SetupWWVBArray DST bits across the 2026 DST end", "[main][frame][dst]")
+{
+	uint8_t signal[60];
+
+	build_frame_at((time_t)1793448000, signal); // 2026-10-31 12:00 UTC, DST in effect
+	TEST_ASSERT_EQUAL_INT(304, decode_day_of_year(signal));
+	TEST_ASSERT_EQUAL_UINT8(1, signal[57]);
+	TEST_ASSERT_EQUAL_UINT8(1, signal[58]);
+
+	build_frame_at((time_t)1793534400, signal); // 2026-11-01 12:00 UTC, DST ends today
+	TEST_ASSERT_EQUAL_INT(305, decode_day_of_year(signal));
+	TEST_ASSERT_EQUAL_UINT8(0, signal[57]);
+	TEST_ASSERT_EQUAL_UINT8(1, signal[58]);
+
+	build_frame_at((time_t)1793620800, signal); // 2026-11-02 12:00 UTC, standard time
+	TEST_ASSERT_EQUAL_INT(306, decode_day_of_year(signal));
+	TEST_ASSERT_EQUAL_UINT8(0, signal[57]);
+	TEST_ASSERT_EQUAL_UINT8(0, signal[58]);
+}
+
 TEST_CASE("get_device_service_name formats PROV suffix from MAC", "[main][wifi]")
 {
 	reset_test_fakes();

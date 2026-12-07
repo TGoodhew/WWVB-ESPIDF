@@ -62,6 +62,7 @@ void SetupTimers();
 void SetupWWVBArray(uint8_t *signal);
 void calculateDSTDays(int year, int *startDay, int *endDay);
 bool isDaylightSavingTime(int year, int daysPassed);
+bool isDstAtStartOfUtcDay(int year, int dayOfYear);
 void LogCurrentTime();
 static void wifi_event_handler(void* arg, esp_event_base_t event_base, int32_t event_id, void* event_data);
 static void get_device_service_name(char *service_name, size_t max);
@@ -491,7 +492,11 @@ void SetupWWVBArray(uint8_t *signal)
     setDUT1(signal); // We're ignoring DUT1 as it has been deprecated and not used in this scenario
     setLeapYear(utcTime.tm_year + 1900, signal);
     setLeapSecond(false, signal); // Ignore leap seconds in this scenario
-    setDST(isDaylightSavingTime(utcTime.tm_year + 1900, utcTime.tm_yday + 1), signal);
+    // Bit 58 = DST at the start of this UTC day, bit 57 = DST at its end, so change days
+    // are announced as "DST begins today" (57/58 = 1/0) or "DST ends today" (0/1).
+    int frameYear = utcTime.tm_year + 1900;
+    int frameDay = utcTime.tm_yday + 1;
+    setDST(isDstAtStartOfUtcDay(frameYear, frameDay), isDaylightSavingTime(frameYear, frameDay), signal);
 }
 
 void SetupTimers()
@@ -788,4 +793,18 @@ bool isDaylightSavingTime(int year, int daysPassed)
     int startDay, endDay;
     calculateDSTDays(year, &startDay, &endDay);
     return (daysPassed >= startDay && daysPassed < endDay);
+}
+
+// DST status at 00:00 UTC on the given UTC day, which is the status at the end of the
+// previous UTC day. On 1 January that is 31 December of the previous year.
+bool isDstAtStartOfUtcDay(int year, int dayOfYear)
+{
+    if (dayOfYear > 1)
+    {
+        return isDaylightSavingTime(year, dayOfYear - 1);
+    }
+
+    int prevYear = year - 1;
+    bool prevIsLeap = ((prevYear % 4 == 0) && (prevYear % 100 != 0)) || (prevYear % 400 == 0);
+    return isDaylightSavingTime(prevYear, prevIsLeap ? 366 : 365);
 }
