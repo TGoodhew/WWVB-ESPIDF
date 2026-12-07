@@ -275,6 +275,66 @@ firmware uses 1-bit duty resolution from the 80 MHz APB clock, which gets closes
 - The LEDC fractional divider alternates between adjacent divisors, so single-period readings
   show about 12.5 ns of jitter. A 1 s gate averages it out.
 
+## Antenna and driver
+
+### Current wiring: coil straight from the GPIO
+
+The prototype has a ferrite rod coil from a clock-receiver kit wired directly from **GPIO26** (A0 on
+the Huzzah32) to **GND**, with nothing in series or in parallel. It works over short distances,
+but it's a weak transmitter and it stresses the pin.
+
+![Voltage across the coil, 500 mV/div, 5 µs/div](images/CoilVoltageDirectDrive.png)
+
+Measured across the coil with a 10× probe (set the scope channel to 10× as well):
+
+| Parameter | Value |
+|---|---|
+| Peak-to-peak | 3.2 V |
+| High level | +1.48 V, sagging to about +1.0 V by the end of each half cycle |
+| Low level | −0.90 V, flat |
+| Average | +0.13 V |
+
+- **The pin is pulled below ground.** When the pin switches low, the coil's current keeps flowing
+  and drags the pin negative until its protection diode clamps it at about −0.9 V. That's every
+  cycle, 60,000 times a second, and well below the −0.3 V minimum the ESP32 datasheet allows on an
+  I/O pin.
+- **The pin is overloaded when high.** The pin only gets to +1.5 V instead of 3.3 V, so about 2 V is
+  lost across its own output transistor. That means a large current, likely at or beyond the pin's
+  drive rating.
+- **Little of that current radiates.** With no resonating capacitor, the coil current is mostly
+  DC plus a small 60 kHz ripple, and only the 60 kHz part produces the field the clock receives.
+
+### Recommended driver
+
+To fix both problems, drive the coil from a proper driver and series-resonate it at 60 kHz:
+
+- **Driver:** a MOSFET gate driver such as a TC4420 or UCC27524 running from 5 V, or an H-bridge
+  such as a DRV8833, fed from GPIO26. The firmware already holds the output low during
+  reduced-carrier periods instead of floating it, so the driver never sees an open input while the
+  tank is ringing.
+- **Series capacitor:** C = 1 / ((2π × 60 kHz)² × L). For a typical 1.5 mH clock rod that's about
+  4.7 nF. Use a C0G/NP0 or polypropylene capacitor rated for **630 V or more**: at resonance the
+  coil and capacitor each carry a large voltage, about 170 V at 0.3 A through 1.5 mH.
+- **Current:** expect about 0.3 A of 60 kHz current in the coil, against an estimated 2–4 mA for an
+  unresonated coil (see #72). That's roughly +38 dB of field and about 4× the range. Don't push a
+  kit coil much past 0.3 A, because its fine wire overheats first.
+- **Tuning:** with the carrier test firmware running, adjust C (or add small trim capacitors) for
+  maximum current. Measure the current as the voltage across a small sense resistor (for example
+  1 Ω) in series with the coil, not with a probe across the coil, which sits at a hundred volts or
+  more at resonance.
+
+Keep the field small anyway. A strong local 60 kHz carrier also blocks your neighbours' clocks from
+receiving the real WWVB broadcast.
+
+## Known limitations
+
+- **No phase modulation.** Since 2012 WWVB also carries a BPSK phase-modulated time code alongside
+  the amplitude code. This firmware generates the amplitude code only, so clocks built on the
+  Everset ES100 receiver, which uses the phase code, will not sync. Clocks that read the
+  amplitude code, which is most consumer clocks, are unaffected.
+- **DUT1 and leap seconds** are always sent as zero (see
+  [WWVB Encoding Implemented Here](#wwvb-encoding-implemented-here)).
+
 ## Troubleshooting
 
 ### BLE provisioning does not start or does not complete
