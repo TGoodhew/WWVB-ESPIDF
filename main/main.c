@@ -46,6 +46,14 @@
 #endif
 #endif
 
+// Compile-time reminder that this build only outputs a test carrier (not a working transmitter)
+#if CONFIG_WWVB_CARRIER_TEST
+#pragma message("WARNING: CONFIG_WWVB_CARRIER_TEST is enabled - this build outputs a continuous carrier only, no WWVB time code.")
+#endif
+
+// LEDC duty for full carrier: 50% at the current 8-bit duty resolution (see Setup60KHzOutput)
+#define WWVB_DUTY_FULL 127
+
 // Function Prototypes - I wanted to keep this as a single file if people wanted to grab it and drop it into their projects
 void TimerSignalReenable_ISR(void *param);
 void ZeroCarrier();
@@ -151,6 +159,21 @@ void app_main(void)
     gpio_reset_pin(status_led_gpio);
     gpio_set_direction(status_led_gpio, GPIO_MODE_OUTPUT);
 
+#if CONFIG_WWVB_CARRIER_TEST
+    // Continuous, unkeyed carrier so a counter can measure its frequency. Wi-Fi,
+    // provisioning, SNTP and the WWVB timers are never started.
+    Setup60KHzOutput();
+    ESP_ERROR_CHECK(ledc_set_duty(ledc_channel.speed_mode, ledc_channel.channel, WWVB_DUTY_FULL));
+    ESP_ERROR_CHECK(ledc_update_duty(ledc_channel.speed_mode, ledc_channel.channel));
+    ESP_ERROR_CHECK(gpio_set_level(status_led_gpio, 1)); // Solid LED: test build, not transmitting time
+    ESP_LOGW("TEST", "CARRIER TEST MODE: continuous %" PRIu32 " Hz carrier on GPIO%d, no WWVB time code",
+             wwvb_carrier_freq_hz, wwvb_output_gpio);
+    while (1)
+    {
+        vTaskDelay(portMAX_DELAY);
+    }
+#endif
+
     ESP_LOGI("NVS", "Initializing NVS partition");
 
     /* Initialize NVS partition */
@@ -249,7 +272,7 @@ void SNTP_callback (struct timeval *tv)
     ESP_ERROR_CHECK(esp_timer_start_periodic(TimerHeartbeat, status_heartbeat_period_us));
 #endif
 
-    ESP_ERROR_CHECK(ledc_set_duty(ledc_channel.speed_mode, ledc_channel.channel, 127));
+    ESP_ERROR_CHECK(ledc_set_duty(ledc_channel.speed_mode, ledc_channel.channel, WWVB_DUTY_FULL));
     ESP_ERROR_CHECK(ledc_update_duty(ledc_channel.speed_mode, ledc_channel.channel));
 
     // Use callback timestamp to align first bit to exact minute boundary.
@@ -578,7 +601,7 @@ void IRAM_ATTR TimerSignalReenable_ISR(void *param)
 {
     (void)param;
     //analogWrite(A0, 127);
-    ESP_ERROR_CHECK(ledc_set_duty(ledc_channel.speed_mode, ledc_channel.channel, 127));
+    ESP_ERROR_CHECK(ledc_set_duty(ledc_channel.speed_mode, ledc_channel.channel, WWVB_DUTY_FULL));
     ESP_ERROR_CHECK(ledc_update_duty(ledc_channel.speed_mode, ledc_channel.channel));
 }
 

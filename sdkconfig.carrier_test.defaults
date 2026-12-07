@@ -1,0 +1,3 @@
+# Layer on top of sdkconfig.defaults to build the continuous-carrier test firmware.
+# See "Measuring the carrier frequency" in README.md.
+CONFIG_WWVB_CARRIER_TEST=y

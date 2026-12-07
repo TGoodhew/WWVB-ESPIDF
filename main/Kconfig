@@ -64,6 +64,15 @@ menu "WWVB Emulator Configuration"
         help
             LEDC carrier frequency in Hz. WWVB nominal carrier is 60000 Hz.
 
+    config WWVB_CARRIER_TEST
+        bool "Continuous carrier for frequency measurement"
+        default n
+        help
+            Output an unkeyed 50% duty carrier on CONFIG_WWVB_OUTPUT_GPIO and skip
+            Wi-Fi, SNTP and WWVB framing. For measuring the carrier frequency
+            with a counter. The status LED stays solidly on as a reminder.
+            Do not use for normal operation.
+
     config WWVB_WIFI_RETRY_LIMIT
         int "WiFi reconnect retry limit"
         range 0 100
