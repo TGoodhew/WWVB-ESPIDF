@@ -113,6 +113,7 @@ void setLeapYear(uint16_t year, uint8_t *signal)
     time_in.tm_year = year - 1900;
     time_in.tm_mon = 2;
     time_in.tm_mday = 0;
+    time_in.tm_hour = 12; // Noon, so a local DST change cannot move the day
 
     mktime(&time_in);
     signal[55] = (time_in.tm_mday == 29) ? 1 : 0;

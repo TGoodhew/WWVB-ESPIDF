@@ -122,6 +122,7 @@ static void reset_test_fakes(void)
 	slot = 0;
 	stagingFrameReady = false;
 	transmissionStarted = false;
+	txAllowed = true;
 	lastTickSystemUs = 0;
 	lastTickTimerUs = 0;
 	frameBuilderTaskHandle = NULL;
@@ -611,6 +612,129 @@ TEST_CASE("SNTP_callback resync mid-minute does not change the slot sequence", "
 	TEST_ASSERT_EQUAL_UINT32(0, runtime_metrics.frames_rebuilt);
 	// ...and re-arms onto the corrected second
 	TEST_ASSERT_EQUAL_UINT32(990150UL, (uint32_t)started_once_us(TimerSecond));
+}
+
+// --- Transmit window (CONFIG_WWVB_TX_WINDOW_ENABLE is on in the test build) ---
+
+// 2026-07-01 00:00:00 UTC, in US daylight saving time
+#define JULY0 ((time_t)1782864000)
+#define MINUTES_US(m) ((int64_t)(m) * 60000000LL)
+
+// Past the on-demand period after boot, with a sync a second ago, in US Pacific time.
+static void set_window_state(int64_t uptime_us)
+{
+	setenv("TZ", CONFIG_WWVB_TX_WINDOW_TZ, 1);
+	tzset();
+	g_fakes.fake_now_us = uptime_us;
+	runtime_metrics.last_sync_time_ms = (uptime_us / 1000) - 1000;
+}
+
+TEST_CASE("TxWindowContains handles a window that wraps past midnight", "[main][window]")
+{
+	// 23:55 to 04:30
+	TEST_ASSERT_FALSE(TxWindowContains(23 * 60 + 54, 2355, 430));
+	TEST_ASSERT_TRUE(TxWindowContains(23 * 60 + 55, 2355, 430));
+	TEST_ASSERT_TRUE(TxWindowContains(0, 2355, 430));
+	TEST_ASSERT_TRUE(TxWindowContains(4 * 60 + 29, 2355, 430));
+	TEST_ASSERT_FALSE(TxWindowContains(4 * 60 + 30, 2355, 430));
+	TEST_ASSERT_FALSE(TxWindowContains(12 * 60, 2355, 430));
+}
+
+TEST_CASE("TxWindowContains handles a same-day window and an all-day window", "[main][window]")
+{
+	TEST_ASSERT_FALSE(TxWindowContains(59, 100, 500));
+	TEST_ASSERT_TRUE(TxWindowContains(60, 100, 500));
+	TEST_ASSERT_TRUE(TxWindowContains(4 * 60 + 59, 100, 500));
+	TEST_ASSERT_FALSE(TxWindowContains(5 * 60, 100, 500));
+	TEST_ASSERT_TRUE(TxWindowContains(12 * 60, 0, 0));
+	TEST_ASSERT_TRUE(TxWindowContains(12 * 60, 2355, 2355));
+}
+
+TEST_CASE("TransmitAllowed always transmits during the on-demand period after boot", "[main][window]")
+{
+	reset_test_fakes();
+	set_window_state(MINUTES_US(CONFIG_WWVB_TX_ON_DEMAND_MINUTES) - 1);
+	TEST_ASSERT_TRUE(TransmitAllowed(MINUTE0)); // 16:00 local, outside the window
+}
+
+TEST_CASE("TransmitAllowed follows the local window after the on-demand period", "[main][window]")
+{
+	reset_test_fakes();
+	set_window_state(MINUTES_US(CONFIG_WWVB_TX_ON_DEMAND_MINUTES));
+	// MINUTE0 is 16:00 PST on 31 Dec 2025
+	TEST_ASSERT_FALSE(TransmitAllowed(MINUTE0));
+	TEST_ASSERT_FALSE(TransmitAllowed(MINUTE0 + 7 * 3600 + 54 * 60)); // 23:54 PST
+	TEST_ASSERT_TRUE(TransmitAllowed(MINUTE0 + 7 * 3600 + 55 * 60));  // 23:55 PST
+	TEST_ASSERT_TRUE(TransmitAllowed(MINUTE0 + 12 * 3600 + 29 * 60)); // 04:29 PST
+	TEST_ASSERT_FALSE(TransmitAllowed(MINUTE0 + 12 * 3600 + 30 * 60)); // 04:30 PST
+}
+
+TEST_CASE("TransmitAllowed uses daylight saving time for the window", "[main][window]")
+{
+	reset_test_fakes();
+	set_window_state(MINUTES_US(CONFIG_WWVB_TX_ON_DEMAND_MINUTES));
+	// 07:30 UTC is 00:30 PDT in July (in the window); in standard time it would be 23:30
+	TEST_ASSERT_TRUE(TransmitAllowed(JULY0 + 7 * 3600 + 30 * 60));
+	// 11:45 UTC is 04:45 PDT (closed); in standard time it would be 03:45
+	TEST_ASSERT_FALSE(TransmitAllowed(JULY0 + 11 * 3600 + 45 * 60));
+}
+
+TEST_CASE("TransmitAllowed stops when the last SNTP sync is too old", "[main][window]")
+{
+	reset_test_fakes();
+	set_window_state(MINUTES_US(CONFIG_WWVB_TX_ON_DEMAND_MINUTES) + MINUTES_US(CONFIG_WWVB_TX_MAX_SYNC_AGE_HOURS * 60));
+	time_t inWindow = MINUTE0 + 8 * 3600; // 00:00 PST
+	TEST_ASSERT_TRUE(TransmitAllowed(inWindow));
+
+	runtime_metrics.last_sync_time_ms = (g_fakes.fake_now_us / 1000) - ((int64_t)CONFIG_WWVB_TX_MAX_SYNC_AGE_HOURS * 3600000LL) - 1;
+	TEST_ASSERT_FALSE(TransmitAllowed(inWindow));
+}
+
+TEST_CASE("TimerSecond_ISR holds the carrier off outside the window but keeps the frames in step", "[main][isr][window]")
+{
+	reset_test_fakes();
+	set_window_state(MINUTES_US(60));
+	stagingFrameMinute = MINUTE0;
+	stagingFrameReady = true;
+	uint8_t *staged = stagingWWVBBuffer;
+	g_fakes.active_timer_handle = TimerCarrierRestore; // last symbol's restore still pending
+	set_system_time(MINUTE0, 150); // 16:00 PST, slot 0
+
+	TimerSecond_ISR(NULL);
+
+	TEST_ASSERT_FALSE(txAllowed);
+	TEST_ASSERT_EQUAL_UINT32(WWVB_DUTY_REDUCED, g_fakes.ledc_last_duty);
+	TEST_ASSERT_EQUAL_INT(1, g_fakes.stop_calls); // restore cancelled...
+	TEST_ASSERT_EQUAL_UINT32(0, (uint32_t)started_once_us(TimerCarrierRestore)); // ...and not restarted
+	TEST_ASSERT_EQUAL_UINT32(999850UL, (uint32_t)started_once_us(TimerSecond));
+	TEST_ASSERT_EQUAL_UINT8(0, slot);
+	TEST_ASSERT_TRUE(activeFrameMinute == MINUTE0);
+	TEST_ASSERT_EQUAL_PTR(staged, activeWWVBBuffer);
+	TEST_ASSERT_EQUAL_UINT32(1, runtime_metrics.frames_swapped);
+
+	// Slot 30 still asks for the next minute's frame
+	set_system_time(MINUTE0 + 30, 150);
+	TimerSecond_ISR(NULL);
+	TEST_ASSERT_TRUE(builderTargetMinute == MINUTE0 + 60);
+	TEST_ASSERT_EQUAL_UINT32(0, (uint32_t)started_once_us(TimerCarrierRestore));
+}
+
+TEST_CASE("TimerSecond_ISR resumes transmitting when the window opens", "[main][isr][window]")
+{
+	reset_test_fakes();
+	set_window_state(MINUTES_US(60));
+	time_t opens = MINUTE0 + 7 * 3600 + 55 * 60; // 23:55 PST
+
+	set_system_time(opens - 1, 150);
+	TimerSecond_ISR(NULL);
+	TEST_ASSERT_FALSE(txAllowed);
+	TEST_ASSERT_EQUAL_UINT32(0, (uint32_t)started_once_us(TimerCarrierRestore));
+
+	set_system_time(opens, 150);
+	TimerSecond_ISR(NULL);
+	TEST_ASSERT_TRUE(txAllowed);
+	TEST_ASSERT_EQUAL_UINT8(0, slot);
+	TEST_ASSERT_EQUAL_UINT32(800000UL, (uint32_t)started_once_us(TimerCarrierRestore)); // marker
 }
 
 TEST_CASE("calculateDSTDays supports multiple years", "[main][dst]")

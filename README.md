@@ -27,6 +27,9 @@ The firmware provisions Wi-Fi over BLE, synchronizes UTC from SNTP, encodes the 
   slot 30 and swapped in at slot `0`. If no frame is ready for the current minute (at start-up, or
   after a large clock step), the tick builds one on the spot.
 - Drives the WWVB carrier with ESP-IDF LEDC PWM on `CONFIG_WWVB_OUTPUT_GPIO`.
+- Can optionally transmit only in a nightly window and for a while after boot, to leave the real
+  WWVB signal clear for neighbours' clocks the rest of the time (off by default, see
+  [Transmit window](#transmit-window-neighbour-courtesy)).
 - Reduces carrier duty to `0` for symbol timing, then restores duty to `127`.
 - Emits `HEALTH` log lines once per minute with frame, timing, Wi-Fi, and SNTP counters.
 - Prints `0`, `1`, and `M` once per second because `WWVBDEBUG` is enabled in `main/main.c` as checked in.
@@ -70,6 +73,9 @@ Project-specific configuration is exposed through `idf.py menuconfig` using symb
 - `CONFIG_WWVB_CARRIER_FREQ_HZ`
 - `CONFIG_WWVB_CARRIER_TEST`
 - `CONFIG_WWVB_WIFI_RETRY_LIMIT`
+- `CONFIG_WWVB_TX_WINDOW_ENABLE`, with `CONFIG_WWVB_TX_WINDOW_TZ`, `CONFIG_WWVB_TX_WINDOW_START`,
+  `CONFIG_WWVB_TX_WINDOW_END`, `CONFIG_WWVB_TX_ON_DEMAND_MINUTES` and
+  `CONFIG_WWVB_TX_MAX_SYNC_AGE_HOURS` (see [Transmit window](#transmit-window-neighbour-courtesy))
 
 Default values from `main/Kconfig`:
 
@@ -183,7 +189,9 @@ What exists in the codebase today:
 
 - `test/main/test_main.c` defines codec-focused Unity tests.
 - `test/main/main_under_test.c` includes `main/main.c` directly with macro-based test doubles for timers, GPIO, LEDC, task notify, Wi-Fi, and event groups.
-- There are `40` `TEST_CASE(...)` definitions across those two files.
+- There are `48` `TEST_CASE(...)` definitions across those two files.
+- `test/sdkconfig.defaults` turns on `CONFIG_WWVB_TX_WINDOW_ENABLE` so the transmit-window code is
+  built and tested, although it's off by default in the firmware.
 - The test app starts `unity_run_menu()`, so the runner is interactive over the serial console.
 
 Build and run the test project:
@@ -207,6 +215,8 @@ Coverage areas in the current tests:
 - `TimerSecond_ISR()` symbol timing, re-arming to the next whole second, slot taken from system time,
   frame swap or rebuild at the minute boundary (including a tick a few ms early), and duplicate ticks
 - `SNTP_callback()` first sync, and a mid-minute resync that leaves the slot sequence unchanged
+- The transmit window: wrap past midnight and its edges, daylight saving time, the on-demand period
+  after boot, a stale SNTP sync, and the tick holding the carrier off while keeping the frames in step
 - Provisioning service name formatting
 - Selected Wi-Fi event handler state transitions and retry behavior
 
@@ -257,6 +267,41 @@ WWVB second started before the GPS second.
 To repeat the measurement, trigger the scope on the PPS rising edge, set 2 ms/div with the trigger
 at the centre, and read where the carrier drops. Peak-detect acquisition shows the carrier envelope
 cleanly at slow timebases.
+
+## Transmit window (neighbour courtesy)
+
+The local 60 kHz carrier doesn't stop at your clock. While it's on, any radio-controlled clock
+nearby hears it instead of the real WWVB broadcast from Fort Collins, and if it were ever wrong
+every clock in range would follow it. Radio-controlled clocks only listen for a few minutes a day,
+usually in the early hours when reception is best, so the carrier doesn't need to be on all day.
+
+`CONFIG_WWVB_TX_WINDOW_ENABLE` (off by default) limits when the carrier is on. With it enabled, the
+firmware transmits only:
+
+- **In the window:** from `CONFIG_WWVB_TX_WINDOW_START` to `CONFIG_WWVB_TX_WINDOW_END` local time,
+  given as HHMM (default `2355` to `430`, 23:55 to 04:30). The window may wrap past midnight. Equal
+  start and end mean all day. Check your clock's manual for when it tries to sync.
+- **On demand:** for `CONFIG_WWVB_TX_ON_DEMAND_MINUTES` after boot (default 15), whatever the
+  time. Press reset to sync a clock now, for example after changing its batteries. `0` turns this off.
+- **While the time is good:** only if the last SNTP sync is less than
+  `CONFIG_WWVB_TX_MAX_SYNC_AGE_HOURS` old (default 24). If Wi-Fi or the NTP server is down for longer
+  than that, it stops rather than send time that may have drifted, and starts again after the next sync.
+
+`CONFIG_WWVB_TX_WINDOW_TZ` is a POSIX TZ string used only to place the window in local time. The
+time code itself is always UTC. Examples:
+
+| Zone | TZ string |
+|---|---|
+| US Pacific (default) | `PST8PDT,M3.2.0,M11.1.0` |
+| US Mountain | `MST7MDT,M3.2.0,M11.1.0` |
+| Arizona | `MST7` |
+| US Central | `CST6CDT,M3.2.0,M11.1.0` |
+| US Eastern | `EST5EDT,M3.2.0,M11.1.0` |
+
+Outside the window the output pin is held low (driven, not floating). The second tick and the frames
+keep running, so transmission picks up on the right second when the window opens, and the `HEALTH`
+lines carry on every minute. The serial log shows `Outside transmit window, carrier held off` and
+`Transmit window open, carrier on` when it changes.
 
 ## Measuring the carrier frequency
 
@@ -349,6 +394,9 @@ firmware uses 1-bit duty resolution from the 80 MHz APB clock, which gets closes
 - Verify `CONFIG_WWVB_OUTPUT_GPIO` matches your wiring.
 - Verify `CONFIG_WWVB_CARRIER_FREQ_HZ` is set to `60000` if you want nominal WWVB carrier frequency.
 - Remember the output duty is intentionally held low until SNTP synchronization completes.
+- If `CONFIG_WWVB_TX_WINDOW_ENABLE` is on, the carrier is also held off outside the transmit window
+  once the first `CONFIG_WWVB_TX_ON_DEMAND_MINUTES` after boot have passed. Look for
+  `Outside transmit window, carrier held off` in the log, or press reset to transmit now.
 
 ### The clock does not lock to the local signal
 
