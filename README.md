@@ -53,7 +53,8 @@ Behavior currently implemented in code:
 - Symbol `0`: carrier suppressed for `200 ms`
 - Symbol `1`: carrier suppressed for `500 ms`
 - Marker `M`: carrier suppressed for `800 ms`
-- DUT1 slots `36, 37, 38, 40, 41, 42, 43` are always encoded as `0`
+- DUT1 is always sent as +0.0 s: sign slots `36, 37, 38` as `101` (positive; `000` isn't a valid
+  sign) and magnitude slots `40, 41, 42, 43` as `0`
 - Leap second is always encoded as `false`
 - DST bits follow NIST SP 432: bit 57 is the DST status at the end of the frame's UTC day and
   bit 58 the status at its start, so the US change days are sent as `10` (DST begins today) and
@@ -252,14 +253,22 @@ WWVB second started before the GPS second.
 |---|---|
 | Before #72: free-running 1 s timer, phase set once at the first sync | +47 ms |
 | Re-armed tick, SNTP without delay compensation | +9.5 ms, +8.9 ms |
-| Re-armed tick, SNTP with delay compensation (current) | −7.9, −5.5, −1.5, −4.4 ms |
+| Re-armed tick, SNTP with delay compensation (current) | −7.9, −5.5, −1.5, −4.4 ms; on later boots −15.6 and −26.6 ms |
+
+![Carrier drop 23 ms before the GPS PPS edge, at 5 ms/div](images/WWVBDropVsPPS.png)
+
+*One second's carrier drop against GPS at 5 ms/div. The scope triggers on the PPS edge (CH2,
+cyan); the carrier on the coil (CH1, yellow) stops about 23 ms before it, so on this boot each
+WWVB second started 23 ms early.*
+
 
 - The tick itself runs 0.13–0.17 ms after the whole second of system time, so almost all of the
   remaining error is in system time, which comes from SNTP over Wi-Fi.
 - With the resync interval cut to 15 s for testing, consecutive syncs mostly moved the clock by less
-  than ±7 ms, with occasional outliers of −49 ms and +77 ms. With the default hourly resync, expect
-  the second to sit within a few ms of UTC most of the time, and occasionally a few tens of ms off
-  for an hour.
+  than ±7 ms, with occasional outliers of −49 ms and +77 ms.
+- So far the second has always started early, by 1.5 to 27 ms depending on the boot. The cause isn't
+  known yet. SNTP's delay compensation assumes the network delay is the same in both directions,
+  which may not hold over Wi-Fi. Expect the second to be within about 30 ms of UTC.
 - Over 13 resyncs in that test, every frame decoded correctly and no second was skipped or sent
   twice.
 - A radio-controlled clock only resolves whole seconds, so any of these errors is invisible on the
@@ -268,6 +277,41 @@ WWVB second started before the GPS second.
 To repeat the measurement, trigger the scope on the PPS rising edge, set 2 ms/div with the trigger
 at the centre, and read where the carrier drops. Peak-detect acquisition shows the carrier envelope
 cleanly at slow timebases.
+
+## On-air frame check
+
+The serial log shows the frame the firmware means to send. To check what actually reaches the coil,
+two full minutes were captured from the coil with the GPS 1 PPS on a second channel. Each second was
+classified by how long the carrier was off, and the result was compared bit for bit with a WWVB frame
+generated for the same UTC minutes, independently of the firmware's encoder. The capture was one
+120 s single-shot acquisition on a DS1104Z, at 10 s/div and 50 kSa/s, triggered on the PPS at second
+`:00`.
+
+Result on 2026-12-07: all 60 bits of both frames match, with exactly one carrier-off period in every
+second and none missing.
+
+| Minute (UTC) | On air | Decodes as |
+|---|---|---|
+| 23:06 | `M00000110M001000011M001100100M000100101M000000010M011000000M` | 23:06, day 341, year 26, DUT1 +0.0 s, not a leap year, no leap second, standard time |
+| 23:07 | `M00000111M001000011M001100100M000100101M000000010M011000000M` | 23:07, day 341, year 26, DUT1 +0.0 s, not a leap year, no leap second, standard time |
+
+| Symbol | Count | Carrier off for |
+|---|---|---|
+| `0` | 77 | 200.0–200.6 ms |
+| `1` | 29 | 500.0–501.1 ms |
+| Marker | 14 | 800.0–801.0 ms |
+
+![One full WWVB minute on the coil, 5 s/div](images/WWVBFullMinute.png)
+
+*One minute at 5 s/div, starting at second `:00`. CH1 (yellow) is the coil voltage: each gap is the
+reduced-carrier part of a second, and the widest gaps, every 10 s, are the markers at slots 0, 9, 19,
+29, 39, 49 and 59. CH2 (cyan) is the GPS 1 PPS.*
+
+![The minute boundary, 1 s/div](images/WWVBMinuteBoundary.png)
+
+*The start of minute 23:13 UTC at 1 s/div, triggered on the PPS for second `:00` (orange T). From
+the left: slot 58 (a `0`, 200 ms off), then the double marker (slots 59 and 0, 800 ms each) that
+marks the start of a minute, then slots 1 to 8 carrying the minute, `001` `0` `0011` = 13.*
 
 ## Transmit window (neighbour courtesy)
 
@@ -433,8 +477,9 @@ limits when it's on.
   the amplitude code. This firmware generates the amplitude code only, so clocks built on the
   Everset ES100 receiver, which uses the phase code, will not sync. Clocks that read the
   amplitude code, which is most consumer clocks, are unaffected.
-- **DUT1 and leap seconds** are always sent as zero (see
-  [WWVB Encoding Implemented Here](#wwvb-encoding-implemented-here)).
+- **DUT1 and leap seconds:** DUT1 is always sent as +0.0 s and the leap-second warning as `0` (see
+  [WWVB Encoding Implemented Here](#wwvb-encoding-implemented-here)). Consumer clocks use neither,
+  and leap seconds are due to end by 2035.
 
 ## Troubleshooting
 
