@@ -63,6 +63,7 @@ Project-specific configuration is exposed through `idf.py menuconfig` using symb
 - `CONFIG_WWVB_STATUS_HEARTBEAT_ENABLE`
 - `CONFIG_WWVB_STATUS_HEARTBEAT_HZ`
 - `CONFIG_WWVB_CARRIER_FREQ_HZ`
+- `CONFIG_WWVB_CARRIER_TEST`
 - `CONFIG_WWVB_WIFI_RETRY_LIMIT`
 
 Default values from `main/Kconfig`:
@@ -75,6 +76,7 @@ Default values from `main/Kconfig`:
 - Status LED heartbeat enabled: `yes`
 - Status LED heartbeat rate: `1 Hz`
 - Carrier frequency: `60000 Hz`
+- Continuous-carrier test mode: `off` (see [Measuring the carrier frequency](#measuring-the-carrier-frequency))
 - Wi-Fi retry limit: `10`
 
 For example, you can override these defaults in your project's `sdkconfig` with:
@@ -176,7 +178,7 @@ What exists in the codebase today:
 
 - `test/main/test_main.c` defines codec-focused Unity tests.
 - `test/main/main_under_test.c` includes `main/main.c` directly with macro-based test doubles for timers, GPIO, LEDC, task notify, Wi-Fi, and event groups.
-- There are `27` `TEST_CASE(...)` definitions across those two files.
+- There are `31` `TEST_CASE(...)` definitions across those two files.
 - The test app starts `unity_run_menu()`, so the runner is interactive over the serial console.
 
 Build and run the test project:
@@ -200,6 +202,57 @@ Coverage areas in the current tests:
 - `TimerSecond_ISR()` symbol timing and buffer swap behavior
 - Provisioning service name formatting
 - Selected Wi-Fi event handler state transitions and retry behavior
+
+## Measuring the carrier frequency
+
+The normal firmware keys the carrier off for 0.2, 0.5 or 0.8 s every second, and holds it off
+until the first SNTP sync. A reciprocal counter sees those gaps as dead time inside its gate, so
+it reads low or unstable. `CONFIG_WWVB_CARRIER_TEST` builds firmware that outputs a continuous,
+unkeyed 50% duty carrier instead, and never starts Wi-Fi, provisioning, SNTP or WWVB framing.
+
+In test mode the status LED stays solidly on, the boot log shows a `CARRIER TEST MODE` warning, and
+the build prints a compile-time warning, so a test build isn't mistaken for a working transmitter.
+
+### Build and flash the test firmware
+
+`sdkconfig.carrier_test.defaults` turns the option on. Build it in its own folder so your normal
+`build/` and `sdkconfig` are untouched:
+
+```bash
+idf.py -B build-carrier-test -D SDKCONFIG=build-carrier-test/sdkconfig -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.carrier_test.defaults" build
+idf.py -B build-carrier-test -p COM3 flash monitor
+```
+
+Flash the normal firmware again afterwards with `idf.py -p COM3 flash`. Alternatively, enable
+"Continuous carrier for frequency measurement" in `idf.py menuconfig` and turn it off again when done.
+
+### Hookup
+
+- **Reference:** a GPSDO 10 MHz output (for example a Z3805A) into the counter's rear-panel
+  **Ext Ref In**. Set the reference oscillator to External, or Auto, which switches over when it
+  detects the signal.
+- **Signal:** **GPIO26** (labelled **A0** on the Huzzah32) to **Channel 1**, with ground to the
+  ESP32 **GND**. Measure at the GPIO, not across the coil, because coil ringing can double-trigger
+  the counter. Disconnect the coil for the cleanest reading.
+
+### HP 53131A settings
+
+- **Function:** Freq 1.
+- **Input:** DC coupling, 1 MΩ, ×1 attenuation (×10 with a 10× probe).
+- **Filter:** 100 kHz low-pass filter on.
+- **Trigger:** auto, 50%.
+- **Gate time:** 1 s, or 10 s for more digits.
+
+Let the board warm up for a few minutes before taking a final reading.
+
+### Expected readings
+
+- With the current 8-bit LEDC duty resolution: about **60,015.0 Hz**. The LEDC divider can't
+  hit 60 kHz exactly at that resolution.
+- With 1-bit resolution: about **59,999.88 Hz**.
+- On top of either, the board crystal's error, typically ±10–20 ppm (about ±0.6–1.2 Hz).
+- The LEDC fractional divider alternates between adjacent divisors, so single-period readings
+  show about 12.5 ns of jitter. A 1 s gate averages it out.
 
 ## Troubleshooting
 
