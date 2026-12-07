@@ -111,16 +111,18 @@ TEST_CASE("setMarkersAndIndicators sets markers and fixed zero bits", "[wwvb]")
     TEST_ASSERT_EQUAL_UINT8(0, signal[54]);
 }
 
-TEST_CASE("setDUT1 clears DUT1 slots", "[wwvb]")
+TEST_CASE("setDUT1 sends +0.0 s with a valid positive sign", "[wwvb]")
 {
     uint8_t signal[60];
     memset(signal, 0xFF, sizeof(signal));
 
     setDUT1(signal);
 
-    TEST_ASSERT_EQUAL_UINT8(0, signal[36]);
+    // Sign: 101 = positive (000 is not a valid pattern)
+    TEST_ASSERT_EQUAL_UINT8(1, signal[36]);
     TEST_ASSERT_EQUAL_UINT8(0, signal[37]);
-    TEST_ASSERT_EQUAL_UINT8(0, signal[38]);
+    TEST_ASSERT_EQUAL_UINT8(1, signal[38]);
+    // Magnitude: 0.0 s
     TEST_ASSERT_EQUAL_UINT8(0, signal[40]);
     TEST_ASSERT_EQUAL_UINT8(0, signal[41]);
     TEST_ASSERT_EQUAL_UINT8(0, signal[42]);

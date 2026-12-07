@@ -547,7 +547,7 @@ void BuildWWVBFrame(time_t minuteStart, uint8_t *signal)
     encodeHour(utcTime.tm_hour, signal);
     encodeMinute(utcTime.tm_min, signal);
     setMarkersAndIndicators(signal);
-    setDUT1(signal); // We're ignoring DUT1 as it has been deprecated and not used in this scenario
+    setDUT1(signal); // Always +0.0 s; consumer clocks don't use DUT1
     setLeapYear(utcTime.tm_year + 1900, signal);
     setLeapSecond(false, signal); // Ignore leap seconds in this scenario
     // Bit 58 = DST at the start of this UTC day, bit 57 = DST at its end, so change days

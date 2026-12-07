@@ -96,11 +96,13 @@ void setMarkersAndIndicators(uint8_t *signal)
     signal[54] = 0;
 }
 
+// DUT1 (UT1 - UTC) is sent as +0.0 s. Slots 36-38 carry the sign and must be 101 (positive) or
+// 010 (negative); 000 isn't a valid pattern. Slots 40-43 are the magnitude in tenths of a second.
 void setDUT1(uint8_t *signal)
 {
-    signal[36] = 0;
+    signal[36] = 1;
     signal[37] = 0;
-    signal[38] = 0;
+    signal[38] = 1;
     signal[40] = 0;
     signal[41] = 0;
     signal[42] = 0;
