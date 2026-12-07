@@ -22,7 +22,8 @@ The firmware provisions Wi-Fi over BLE, synchronizes UTC from SNTP, encodes the 
 - Uses two 60-byte buffers and swaps them only at slot `0` to avoid mid-frame corruption.
 - Starts transmission on the next UTC minute boundary after the first SNTP synchronization callback.
 - Drives the WWVB carrier with ESP-IDF LEDC PWM on `CONFIG_WWVB_OUTPUT_GPIO`.
-- Reduces carrier duty to `0` for symbol timing, then restores duty to `127`.
+- Holds the output low (duty `0`) for the reduced-carrier part of each symbol, then restores 50% duty
+  (duty `1` at 1-bit resolution). The output is never floated, so a coil can't kick back.
 - Emits `HEALTH` log lines once per minute with frame, timing, Wi-Fi, and SNTP counters.
 - Prints `0`, `1`, and `M` once per second because `WWVBDEBUG` is enabled in `main/main.c` as checked in.
 
@@ -239,7 +240,9 @@ Flash the normal firmware again afterwards with `idf.py -p COM3 flash`. Alternat
 
 - **Function:** Freq 1.
 - **Input:** DC coupling, 1 MΩ, ×1 attenuation (×10 with a 10× probe).
-- **Filter:** 100 kHz low-pass filter on.
+- **Filter:** 100 kHz low-pass filter on. Without it the counter triggers on the fast ringing at
+  each edge: frequency still reads correctly, but duty cycle, pulse width and totalize readings are
+  wrong (for example 0.24% duty and 60,142 counts in 1 s, instead of about 50% and 59,999).
 - **Trigger:** auto, 50%.
 - **Gate time:** 1 s, or 10 s for more digits.
 
@@ -252,15 +255,21 @@ firmware uses 1-bit duty resolution from the 80 MHz APB clock, which gets closes
 
 | LEDC setting | Divider | Calculated | Measured (Huzzah32) |
 |---|---|---|---|
-| 1-bit, APB 80 MHz (current) | 666 + 171/256 | 59,999.88 Hz | 59,999.620 Hz |
+| 1-bit, APB 80 MHz (current) | 666 + 171/256 | 59,999.88 Hz | 59,999.60 to 59,999.68 Hz |
 | 1-bit, `LEDC_AUTO_CLK` (picks the 1 MHz REF_TICK) | 8 + 85/256 | 60,009.38 Hz | 60,009.117 Hz |
 | 8-bit, APB 80 MHz (before #72) | 5 + 53/256 | 60,015.00 Hz | 60,014.747 Hz |
 
 - On top of the calculated value, add the board crystal's error, typically ±10–20 ppm (about
   ±0.6–1.2 Hz).
-- The measured values above are 10 s gate readings on an HP 53131A using its internal timebase.
-  All three are about −4.3 ppm from the calculated value, which is the board crystal and the
-  counter's timebase together. Use an external GPS reference to separate the two.
+- Measured on an HP 53131A with a 10 s gate. The current 1-bit row was measured against a Z3805A
+  GPSDO reference at several times on 2026-12-07. The other two rows are single readings on the
+  counter's internal oven timebase (option 010), which agreed with the GPSDO to better than
+  0.01 ppm, so those readings need no correction.
+- The difference from the calculated value is the Huzzah32's 40 MHz crystal: −3.4 to −4.7 ppm on
+  this board. It isn't constant. The carrier wandered by about 0.5 ppm (30 mHz) over ten minutes
+  at a time, so quote a ppm figure together with when it was taken.
+- Over 10 consecutive 1 s gates the carrier scattered by 0.55 mHz (1σ, 9 × 10⁻⁹), so a 1 s gate is
+  enough for a single reading.
 - Don't remove `.clk_cfg = LEDC_USE_APB_CLK` from `Setup60KHzOutput()`. With `LEDC_AUTO_CLK`, the
   ESP32 driver tries REF_TICK first, and at 1-bit resolution that gives a carrier 9 Hz high.
 - The LEDC fractional divider alternates between adjacent divisors, so single-period readings
