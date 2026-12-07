@@ -4,6 +4,17 @@
 
 #include "unity.h"
 
+// Pull in FreeRTOS before the overrides below: task.h defines xTaskNotifyGive as a
+// macro, so it must already be included (and include-guarded) when we redefine it.
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/event_groups.h"
+
+// These two can't pick up a prototype from the renamed header declaration (one is a macro,
+// the other is already declared above), and C23 rejects implicit declarations.
+BaseType_t test_xTaskNotifyGive(TaskHandle_t xTaskToNotify);
+EventBits_t test_xEventGroupSetBits(EventGroupHandle_t xEventGroup, const EventBits_t uxBitsToSet);
+
 // Redirect selected runtime dependencies to deterministic test doubles.
 #define app_main wwvb_app_main_disabled_for_tests
 #define time test_time
@@ -17,6 +28,7 @@
 #undef xTaskNotifyGive
 #define xTaskNotifyGive(xTaskToNotify) test_xTaskNotifyGive(xTaskToNotify)
 #define esp_wifi_connect test_esp_wifi_connect
+#undef xEventGroupSetBits
 #define xEventGroupSetBits test_xEventGroupSetBits
 #define esp_wifi_get_mac test_esp_wifi_get_mac
 
