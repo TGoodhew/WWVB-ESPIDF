@@ -445,11 +445,10 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base, int32_t e
                 break;
             case NETWORK_PROV_WIFI_CRED_RECV:
             {
+                // Log the SSID only. The password must never reach the serial log.
                 wifi_sta_config_t *wifi_sta_cfg = (wifi_sta_config_t *)event_data;
-                ESP_LOGI("WiFi", "Received Wi-Fi credentials"
-                         "\n\tSSID     : %s\n\tPassword : %s",
-                         (const char *) wifi_sta_cfg->ssid,
-                         (const char *) wifi_sta_cfg->password);
+                ESP_LOGI("WiFi", "Received Wi-Fi credentials for SSID \"%.32s\"",
+                         (const char *) wifi_sta_cfg->ssid);
                 break;
             }
             case NETWORK_PROV_WIFI_CRED_FAIL:
