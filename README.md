@@ -4,6 +4,14 @@ This ESP-IDF project generates a local WWVB-compatible 60 kHz signal on an ESP32
 
 The firmware provisions Wi-Fi over BLE, synchronizes UTC from SNTP, encodes the WWVB time frame, and drives a 60 kHz carrier with WWVB-style pulse-width modulation.
 
+> [!NOTE]
+> **Phase modulation is in development on an experimental branch.** The
+> [`phase-modulation`](https://github.com/TGoodhew/WWVB-ESPIDF/tree/phase-modulation) branch
+> ([PR #83](https://github.com/TGoodhew/WWVB-ESPIDF/pull/83)) adds WWVB's phase-modulated time code
+> for clocks built on the Everset ES100 receiver. It has been checked on the bench against the NIST
+> format but **has not yet been verified with a phase-modulation receiver**, so it stays off `main`
+> until it has been tested. This branch (`main`) sends the amplitude code only.
+
 ## Repository Layout
 
 - `main/main.c` contains system startup, BLE provisioning, Wi-Fi handling, SNTP synchronization, timer setup, frame buffering, and carrier modulation.
@@ -476,7 +484,9 @@ limits when it's on.
 - **No phase modulation.** Since 2012 WWVB also carries a BPSK phase-modulated time code alongside
   the amplitude code. This firmware generates the amplitude code only, so clocks built on the
   Everset ES100 receiver, which uses the phase code, will not sync. Clocks that read the
-  amplitude code, which is most consumer clocks, are unaffected.
+  amplitude code, which is most consumer clocks, are unaffected. An experimental, not yet
+  verified implementation is on the
+  [`phase-modulation`](https://github.com/TGoodhew/WWVB-ESPIDF/tree/phase-modulation) branch.
 - **DUT1 and leap seconds:** DUT1 is always sent as +0.0 s and the leap-second warning as `0` (see
   [WWVB Encoding Implemented Here](#wwvb-encoding-implemented-here)). Consumer clocks use neither,
   and leap seconds are due to end by 2035.
