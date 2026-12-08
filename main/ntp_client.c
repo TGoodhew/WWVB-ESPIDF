@@ -1,3 +1,17 @@
+// The firmware's own SNTP client: a FreeRTOS task that asks an NTP server for the time over UDP
+// (lwIP sockets) and keeps the ESP32's system time on UTC. Why it exists instead of lwIP's built-in
+// client is explained in ntp_client.h. The packet handling and the maths are in ntp_math.c, which
+// has no ESP-IDF calls so it can be unit tested; this file does the networking, timing and logging.
+//
+// The task loop (NtpClientTask()):
+//   1. Open a UDP socket and look up the server's address (again after repeated failures).
+//   2. Send requests: a burst of 8, 2 s apart, until the first sync; then one per poll interval.
+//      Each good reply becomes a sample in the filter (the last 8 samples).
+//   3. Take the filter's best sample. If it is newer than the last one used, update the clock
+//      model with it, set system time from the model and tell main.c (the on_sync callback).
+//   4. Wait for the next poll. While waiting, set system time from the model once a second, so
+//      the crystal's frequency error is corrected continuously rather than in a jump at each poll.
+
 #include "ntp_client.h"
 
 #include <errno.h>
@@ -26,16 +40,18 @@ static const char *TAG = "SNTP";
 // Above the frame builder, so the task wakes as soon as a reply arrives and the receive time is
 // taken without delay. Below lwIP's tcpip task.
 #define NTP_TASK_PRIORITY 10
-// How often system time is put back on the clock model between NTP requests. At a 12 ppm crystal
-// error that is a 12 us correction each time.
+// How often system time is put back on the clock model between NTP requests. At a 10 ppm crystal
+// error that is a 10 us correction each time.
 #define NTP_DISCIPLINE_INTERVAL_MS 1000
 
-static const char *s_server;
-static uint32_t s_poll_seconds;
-static ntp_sync_cb_t s_on_sync;
-static ntp_clock_t s_clock;
-static volatile int32_t s_freq_ppb;
+static const char *s_server;        // host name from CONFIG_WWVB_NTP_SERVER
+static uint32_t s_poll_seconds;     // CONFIG_WWVB_NTP_POLL_SECONDS
+static ntp_sync_cb_t s_on_sync;     // SNTP_callback() in main.c
+static ntp_clock_t s_clock;         // UTC against esp_timer; used only by the client task
+static volatile int32_t s_freq_ppb; // copy of s_clock.freq_ppb for ntp_client_frequency_ppb()
 
+// Look up the server's IPv4 address with DNS. pool.ntp.org hands out different servers in turn,
+// so a fresh lookup after repeated failures usually moves the client to another server.
 static bool ResolveServer(struct sockaddr_in *addr)
 {
     struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_DGRAM};
@@ -56,15 +72,18 @@ static bool ResolveServer(struct sockaddr_in *addr)
     return true;
 }
 
-// Send one request and wait for its reply. Replies to earlier, timed-out requests are skipped.
+// Send one request and wait up to NTP_REPLY_TIMEOUT_MS for its reply. Replies to earlier,
+// timed-out requests are skipped. On success, fills in sample and returns true.
 static bool QueryServer(int sock, const struct sockaddr_in *server, ntp_sample_t *sample)
 {
     uint8_t packet[NTP_PACKET_SIZE];
+    // A random number identifies this request; the server echoes it back (see ntp_build_request()).
     uint64_t nonce = ((uint64_t)esp_random() << 32) | esp_random();
     if (nonce == 0)
         nonce = 1;
     ntp_build_request(packet, nonce);
 
+    // T1 and T4 are read from esp_timer right next to the send and the receive.
     int64_t sent_us = esp_timer_get_time();
     if (sendto(sock, packet, sizeof(packet), 0, (const struct sockaddr *)server, sizeof(*server)) != sizeof(packet))
     {
@@ -72,6 +91,8 @@ static bool QueryServer(int sock, const struct sockaddr_in *server, ntp_sample_t
         return false;
     }
 
+    // Keep reading until this request's reply arrives or the deadline passes. Each read waits only
+    // for the time left (SO_RCVTIMEO), so a stray packet doesn't extend the timeout.
     int64_t deadline_us = sent_us + (int64_t)NTP_REPLY_TIMEOUT_MS * 1000;
     while (1)
     {
@@ -87,7 +108,8 @@ static bool QueryServer(int sock, const struct sockaddr_in *server, ntp_sample_t
         int length = recvfrom(sock, reply, sizeof(reply), 0, (struct sockaddr *)&from, &from_len);
         int64_t received_us = esp_timer_get_time();
         if (length < 0)
-            break;
+            break; // timed out
+        // Ignore packets from anywhere but the server, and late replies to an earlier request.
         if (from.sin_addr.s_addr != server->sin_addr.s_addr || from.sin_port != server->sin_port)
             continue;
 
@@ -108,6 +130,8 @@ static bool QueryServer(int sock, const struct sockaddr_in *server, ntp_sample_t
     return false;
 }
 
+// Log a reply. Once in sync, also log how far system time is from what the reply says, a direct
+// view of the clock's error at that moment (including the reply's own network error).
 static void LogSample(const ntp_sample_t *sample, bool synced)
 {
     if (!synced)
@@ -123,7 +147,9 @@ static void LogSample(const ntp_sample_t *sample, bool synced)
              system_us - ntp_sample_utc_at(sample, local_us));
 }
 
-// Set system time from the clock model.
+// Set system time from the clock model. On ESP-IDF, settimeofday() only records the difference
+// between system time and the internal clock, so calling it every second is cheap. (adjtime(),
+// which slews the clock, can't be used for this: it only slews at a fixed rate of 1/64.)
 static struct timeval SetSystemTime(void)
 {
     int64_t utc_us = ntp_clock_utc_at(&s_clock, esp_timer_get_time());
@@ -132,6 +158,9 @@ static struct timeval SetSystemTime(void)
     return tv;
 }
 
+// Move the clock model onto the chosen sample (which also updates the frequency estimate), set
+// system time from it, and tell main.c. The logged "Clock was N us from the reply" is how far the
+// model had drifted from the sample: positive when system time was ahead.
 static void UseSample(const ntp_sample_t *sample)
 {
     bool first = !s_clock.set;
@@ -147,7 +176,8 @@ static void UseSample(const ntp_sample_t *sample)
 }
 
 // Wait, keeping system time on the clock model (once there is one) so it doesn't drift with the
-// board crystal.
+// board crystal. xTaskDelayUntil() wakes at fixed intervals from last_wake, so the time spent
+// setting the clock doesn't add up over a long wait.
 static void WaitDisciplined(uint32_t wait_ms)
 {
     TickType_t last_wake = xTaskGetTickCount();
@@ -164,6 +194,7 @@ static void WaitDisciplined(uint32_t wait_ms)
     }
 }
 
+// The client task; see the loop outline at the top of this file. It never returns.
 static void NtpClientTask(void *param)
 {
     (void)param;
@@ -200,6 +231,7 @@ static void NtpClientTask(void *param)
             ntp_filter_clear(&filter); // samples are only compared against the same server
         }
 
+        // Until the first sync, a burst; after it, a single request.
         int requests = synced ? 1 : NTP_BURST_COUNT;
         for (int i = 0; i < requests; i++)
         {
@@ -234,10 +266,12 @@ static void NtpClientTask(void *param)
             ESP_LOGW(TAG, "%d NTP requests unanswered, looking %s up again", failures, s_server);
             resolved = false;
         }
+        // Not yet synced (every request in the burst failed): try another burst shortly.
         WaitDisciplined(synced ? s_poll_seconds * 1000UL : NTP_BURST_SPACING_MS);
     }
 }
 
+// Called once from main.c after Wi-Fi is connected.
 void ntp_client_start(const char *server, uint32_t poll_seconds, ntp_sync_cb_t on_sync)
 {
     s_server = server;

@@ -1,7 +1,18 @@
+// WWVB frame encoding. Each function writes one field into a 60-slot frame, signal[0..59], where
+// signal[s] is the symbol sent in second s of the minute: 0, 1, or 2 for a marker. The slot
+// numbers and bit weights are from NIST Special Publication 432 and NIST's "WWVB time code
+// format" page (linked in README.md). BuildWWVBFrame() in main.c calls these in turn.
+//
+// The amplitude fields are binary-coded decimal (BCD): each decimal digit is sent as its own
+// 4-bit binary group. For example minute 37 is sent as 3 (011) and 7 (0111), with bit weights
+// 40, 20, 10 and 8, 4, 2, 1. Slots between the groups are always 0 or markers.
+
 #include "wwvb_codec.h"
 
 #include <time.h>
 
+// Convert a number from 0 to 999 to BCD: hundreds in bits 8-11, tens in bits 4-7, ones in bits
+// 0-3. For example 365 becomes 0x365. The encode functions below pick single bits out of this.
 uint16_t BitsEncoder(uint16_t n)
 {
     uint16_t result = 0;
@@ -17,6 +28,7 @@ uint16_t BitsEncoder(uint16_t n)
     return result;
 }
 
+// Year (last two digits) in slots 45-48 (tens: 80, 40, 20, 10) and 50-53 (ones: 8, 4, 2, 1).
 void encodeYear(uint16_t year, uint8_t *signal)
 {
     int yearBCD = year % 100;
@@ -32,6 +44,8 @@ void encodeYear(uint16_t year, uint8_t *signal)
     signal[53] = (bitsResult & 0x01);
 }
 
+// Day of the year (1-366) in slots 22-23 (hundreds: 200, 100), 25-28 (tens: 80, 40, 20, 10) and
+// 30-33 (ones: 8, 4, 2, 1).
 void encodeDayOfYear(uint16_t dayOfYear, uint8_t *signal)
 {
     uint16_t bitsResult = BitsEncoder(dayOfYear);
@@ -48,6 +62,7 @@ void encodeDayOfYear(uint16_t dayOfYear, uint8_t *signal)
     signal[33] = (bitsResult & 0x0001);
 }
 
+// UTC hour (0-23) in slots 12-13 (tens: 20, 10) and 15-18 (ones: 8, 4, 2, 1).
 void encodeHour(uint8_t hour, uint8_t *signal)
 {
     uint16_t bitsResult = BitsEncoder(hour);
@@ -60,6 +75,7 @@ void encodeHour(uint8_t hour, uint8_t *signal)
     signal[18] = (bitsResult & 0x01);
 }
 
+// Minute (0-59) in slots 1-3 (tens: 40, 20, 10) and 5-8 (ones: 8, 4, 2, 1).
 void encodeMinute(uint8_t minute, uint8_t *signal)
 {
     uint16_t bitsResult = BitsEncoder(minute);
@@ -73,6 +89,9 @@ void encodeMinute(uint8_t minute, uint8_t *signal)
     signal[8] = (bitsResult & 0x01);
 }
 
+// Markers (value 2) in slots 0, 9, 19, 29, 39, 49 and 59. The marker in slot 59 followed by the one
+// in slot 0 of the next minute, two in a row, is how a receiver finds the start of the minute.
+// Also clears the unused slots, which are always sent as 0.
 void setMarkersAndIndicators(uint8_t *signal)
 {
     signal[0] = 2;
@@ -109,6 +128,8 @@ void setDUT1(uint8_t *signal)
     signal[43] = 0;
 }
 
+// Slot 55: 1 in a leap year. Day 0 of March is normalised by mktime() to the last day of February,
+// which is the 29th only in a leap year.
 void setLeapYear(uint16_t year, uint8_t *signal)
 {
     struct tm time_in = {0};
@@ -121,6 +142,8 @@ void setLeapYear(uint16_t year, uint8_t *signal)
     signal[55] = (time_in.tm_mday == 29) ? 1 : 0;
 }
 
+// Slot 56: 1 warns that a leap second will be added at the end of this month. The firmware always
+// sends 0.
 void setLeapSecond(bool IsLeap, uint8_t *signal)
 {
     signal[56] = IsLeap ? 1 : 0;
@@ -136,6 +159,11 @@ void setDST(bool dstAtStartOfDay, bool dstAtEndOfDay, uint8_t *signal)
 }
 
 // ---- Phase-modulated time code (NIST Enhanced WWVB Broadcast Format, Rev 1.01) ----
+// Since 2012 WWVB also sends one bit per second in the carrier's phase: 0 leaves it as it is, 1
+// inverts it. This is a separate code from the amplitude one above, for receivers such as the
+// Everset ES100. Instead of BCD fields it sends the minute as a single binary count (minutes
+// since 2000), protected by Hamming parity bits. The phase bits go in their own 60-slot array,
+// phase[0..59]; table and section numbers below refer to the NIST document.
 
 // 13-bit time-frame sync word sync_T[12..0], sent in slots 0-12 (Table 3)
 static const uint8_t pmSyncT[13] = {0, 0, 1, 1, 1, 0, 1, 1, 0, 1, 0, 0, 0};
@@ -154,13 +182,16 @@ static const uint32_t pmParityMask[5] = {
         (1u << 12) | (1u << 8) | (1u << 7) | (1u << 5) | (1u << 4) | (1u << 3) | (1u << 1),
 };
 
-// Minutes since 2000-01-01 00:00 UTC: the 26-bit time word for the minute starting at utcSeconds
+// Minutes since 2000-01-01 00:00 UTC: the 26-bit time word for the minute starting at utcSeconds.
+// 946684800 is 2000-01-01 00:00 UTC in Unix time (seconds since 1970-01-01).
 uint32_t wwvbMinutesSince2000(int64_t utcSeconds)
 {
     return (uint32_t)((utcSeconds - 946684800LL) / 60);
 }
 
-// The five parity bits time_par[4..0], returned with time_par[4] as bit 4
+// The five parity bits time_par[4..0], returned with time_par[4] as bit 4. Each parity bit is the
+// XOR of a different subset of the time word's bits (pmParityMask), which lets a receiver detect
+// and correct a wrong bit.
 uint8_t wwvbTimeParity(uint32_t minutes)
 {
     uint8_t parity = 0;
@@ -168,6 +199,7 @@ uint8_t wwvbTimeParity(uint32_t minutes)
     {
         uint32_t bits = minutes & pmParityMask[n];
         uint8_t p = 0;
+        // XOR of the selected bits: flip p once per set bit (bits &= bits - 1 clears the lowest).
         while (bits)
         {
             p ^= 1;
@@ -188,6 +220,10 @@ uint8_t wwvbDstLsCode(bool dstOn1, bool dstOn0)
 }
 
 // Fill phase[0..59] with one one-minute PM time frame (Table 1). Reserved bits 29 and 39 are 0.
+// minutes: from wwvbMinutesSince2000(); dstOn1/dstOn0: the same flags as amplitude bits 57 and 58;
+// dstNext: the next DST change (WWVB_PM_DST_NEXT_US); notice: the NIST notice bit (slot 49).
+// The time word is spread over slots 18-46, most significant bit first, skipping slot 19 (which
+// repeats the lowest bit) and the reserved slots 29 and 39.
 void encodePhaseFrame(uint32_t minutes, bool dstOn1, bool dstOn0, uint8_t dstNext, bool notice, uint8_t *phase)
 {
 #define TIME_BIT(n) ((uint8_t)((minutes >> (n)) & 1u))

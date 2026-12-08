@@ -1,3 +1,8 @@
+// The test app's entry point, and Unity tests for the WWVB frame encoding in main/wwvb_codec.c
+// (amplitude code [wwvb], phase code [pm]). The tests for main.c are in main_under_test.c and those
+// for the NTP client's maths in test_ntp.c. Build and run them as described under "Testing" in
+// README.md.
+
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
