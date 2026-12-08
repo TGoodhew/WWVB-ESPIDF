@@ -36,7 +36,8 @@ int test_gettimeofday(struct timeval *tv, void *tz);
 #undef xEventGroupSetBits
 #define xEventGroupSetBits test_xEventGroupSetBits
 #define esp_wifi_get_mac test_esp_wifi_get_mac
-#define sntp_restart test_sntp_restart
+#define esp_wifi_set_ps test_esp_wifi_set_ps
+#define network_prov_mgr_deinit test_network_prov_mgr_deinit
 
 // Compile production source into this translation unit so static symbols
 // can be directly tested here.
@@ -57,7 +58,8 @@ int test_gettimeofday(struct timeval *tv, void *tz);
 #undef esp_wifi_connect
 #undef xEventGroupSetBits
 #undef esp_wifi_get_mac
-#undef sntp_restart
+#undef esp_wifi_set_ps
+#undef network_prov_mgr_deinit
 
 #define MAX_TIMER_STARTS 8
 
@@ -107,7 +109,9 @@ typedef struct
 	uint8_t fake_mac[6];
 	int wifi_get_mac_calls;
 
-	int sntp_restart_calls;
+	int wifi_set_ps_calls;
+	wifi_ps_type_t wifi_last_ps;
+	int prov_deinit_calls;
 } test_fakes_t;
 
 static test_fakes_t g_fakes;
@@ -266,10 +270,17 @@ esp_err_t test_esp_wifi_get_mac(wifi_interface_t ifx, uint8_t mac[6])
 	return ESP_OK;
 }
 
-bool test_sntp_restart(void)
+esp_err_t test_esp_wifi_set_ps(wifi_ps_type_t type)
 {
-	g_fakes.sntp_restart_calls++;
-	return true;
+	g_fakes.wifi_set_ps_calls++;
+	g_fakes.wifi_last_ps = type;
+	return ESP_OK;
+}
+
+esp_err_t test_network_prov_mgr_deinit(void)
+{
+	g_fakes.prov_deinit_calls++;
+	return ESP_OK;
 }
 
 // Last timeout a one-shot timer was started with, or 0 if it wasn't started.
@@ -582,13 +593,30 @@ TEST_CASE("SNTP_callback first sync starts the tick at the next whole second", "
 	reset_test_fakes();
 	struct timeval tv = {.tv_sec = MINUTE0 + 25, .tv_usec = 250000};
 
-	SNTP_callback(&tv);
+	SNTP_callback(&tv, 31000);
 
 	TEST_ASSERT_TRUE(transmissionStarted);
 	TEST_ASSERT_EQUAL_UINT32(750000UL, (uint32_t)started_once_us(TimerSecond));
 	TEST_ASSERT_EQUAL_UINT32(WWVB_DUTY_FULL, g_fakes.ledc_last_duty);
-	TEST_ASSERT_EQUAL_INT(1, g_fakes.sntp_restart_calls);
 	TEST_ASSERT_EQUAL_UINT32(1, runtime_metrics.sntp_syncs);
+	TEST_ASSERT_EQUAL_INT32(31000, (int32_t)runtime_metrics.last_sntp_rtt_us);
+}
+
+TEST_CASE("SNTP_callback resync before the first tick reports no step", "[main][sntp]")
+{
+	reset_test_fakes();
+	struct timeval tv = {.tv_sec = MINUTE0 + 25, .tv_usec = 250000};
+	SNTP_callback(&tv, 31000);
+	int calls_before = g_fakes.start_once_calls;
+
+	// A second sync lands before the first tick has fired
+	g_fakes.fake_now_us = 400000;
+	SNTP_callback(&tv, 28000);
+
+	TEST_ASSERT_EQUAL_UINT32(2, runtime_metrics.sntp_syncs);
+	TEST_ASSERT_EQUAL_INT32(0, (int32_t)runtime_metrics.last_sntp_step_us);
+	TEST_ASSERT_EQUAL_INT32(28000, (int32_t)runtime_metrics.last_sntp_rtt_us);
+	TEST_ASSERT_EQUAL_INT(calls_before, g_fakes.start_once_calls);
 }
 
 TEST_CASE("SNTP_callback resync mid-minute does not change the slot sequence", "[main][sntp]")
@@ -610,13 +638,12 @@ TEST_CASE("SNTP_callback resync mid-minute does not change the slot sequence", "
 	int duty_calls_before = g_fakes.ledc_set_duty_calls;
 	g_fakes.fake_now_us = 100400000;
 	struct timeval synced = {.tv_sec = MINUTE0 + 25, .tv_usec = 410000};
-	SNTP_callback(&synced);
+	SNTP_callback(&synced, 27000);
 
 	TEST_ASSERT_EQUAL_INT(calls_before, g_fakes.start_once_calls);
 	TEST_ASSERT_EQUAL_INT(duty_calls_before, g_fakes.ledc_set_duty_calls);
 	TEST_ASSERT_EQUAL_PTR(old_active, activeWWVBBuffer);
 	TEST_ASSERT_EQUAL_PTR(old_staging, stagingWWVBBuffer);
-	TEST_ASSERT_EQUAL_INT(0, g_fakes.sntp_restart_calls);
 	TEST_ASSERT_EQUAL_INT32(9850, (int32_t)runtime_metrics.last_sntp_step_us);
 
 	// The already-armed tick now fires 9.85 ms late by the corrected clock: still second 26
@@ -991,4 +1018,34 @@ TEST_CASE("wifi_event_handler GOT_IP updates state and counters", "[main][wifi]"
 
 	wifi_event_handler(NULL, IP_EVENT, IP_EVENT_STA_GOT_IP, &got_ip);
 	TEST_ASSERT_EQUAL_UINT32(1, runtime_metrics.wifi_reconnects);
+}
+
+TEST_CASE("wifi_event_handler GOT_IP turns power save off unless provisioning", "[main][wifi]")
+{
+	reset_test_fakes();
+	ip_event_got_ip_t got_ip = {0};
+
+	provisioning_in_progress = false;
+	wifi_event_handler(NULL, IP_EVENT, IP_EVENT_STA_GOT_IP, &got_ip);
+	TEST_ASSERT_EQUAL_INT(1, g_fakes.wifi_set_ps_calls);
+	TEST_ASSERT_EQUAL_INT(WIFI_PS_NONE, g_fakes.wifi_last_ps);
+
+	// Bluetooth still shares the radio while provisioning, so power save must stay on.
+	reset_test_fakes();
+	provisioning_in_progress = true;
+	wifi_event_handler(NULL, IP_EVENT, IP_EVENT_STA_GOT_IP, &got_ip);
+	TEST_ASSERT_EQUAL_INT(0, g_fakes.wifi_set_ps_calls);
+}
+
+TEST_CASE("wifi_event_handler PROV_END releases Bluetooth, then turns power save off", "[main][wifi]")
+{
+	reset_test_fakes();
+
+	provisioning_in_progress = true;
+	wifi_event_handler(NULL, NETWORK_PROV_EVENT, NETWORK_PROV_END, NULL);
+	TEST_ASSERT_FALSE(provisioning_in_progress);
+	TEST_ASSERT_EQUAL_INT(1, g_fakes.prov_deinit_calls);
+	TEST_ASSERT_EQUAL_INT(1, g_fakes.wifi_set_ps_calls);
+	TEST_ASSERT_EQUAL_INT(WIFI_PS_NONE, g_fakes.wifi_last_ps);
+	TEST_ASSERT_EQUAL_INT(1, g_fakes.wifi_connect_calls);
 }

@@ -15,6 +15,9 @@ The firmware provisions Wi-Fi over BLE, synchronizes UTC from SNTP, encodes the 
 
 - `main/main.c` contains system startup, BLE provisioning, Wi-Fi handling, SNTP synchronization, timer setup, frame buffering, and carrier modulation.
 - `main/wwvb_codec.c` and `main/wwvb_codec.h` contain the WWVB frame encoding helpers.
+- `main/ntp_client.c` is the firmware's own SNTP client (a FreeRTOS task using lwIP sockets), and
+  `main/ntp_math.c` holds its packet handling and sample filter, kept free of ESP-IDF calls so they
+  can be unit tested.
 - `main/Kconfig` defines the project-specific `menuconfig` options.
 - `test/` is a separate ESP-IDF Unity test project for codec logic, frame generation, ISR timing, DST logic, and selected Wi-Fi/provisioning behavior.
 - `images/` contains scope and spectrum screenshots referenced below.
@@ -24,7 +27,12 @@ The firmware provisions Wi-Fi over BLE, synchronizes UTC from SNTP, encodes the 
 - Uses Espressif network provisioning over BLE with `NETWORK_PROV_SECURITY_1`.
 - Advertises with a provisioning service name in the form `PROV_XXXXXX`, derived from STA MAC bytes 3 through 5.
 - Waits for Wi-Fi before starting SNTP.
-- Uses `CONFIG_WWVB_NTP_SERVER` as the SNTP host.
+- Uses `CONFIG_WWVB_NTP_SERVER` as the SNTP host, with its own SNTP client: a burst of 8 requests
+  2 s apart until the first sync, then one request every `CONFIG_WWVB_NTP_POLL_SECONDS` (64 s). It
+  sets the clock from the recent reply with the shortest round trip (see
+  [Second timing](#second-timing)).
+- Turns Wi-Fi power save off once provisioning has released Bluetooth, so NTP replies aren't held
+  by the access point (`CONFIG_WWVB_WIFI_POWER_SAVE_OFF`, on by default).
 - Starts transmission at the next whole second after the first SNTP synchronization, mid-minute if
   need be. Later SNTP resyncs only correct system time; they don't touch the timers or frames.
 - Re-arms the second tick every second for the next whole second of system time, and takes the slot
@@ -156,6 +164,8 @@ Project-specific configuration is exposed through `idf.py menuconfig` using symb
 
 - `CONFIG_WWVB_WIFI_POP`
 - `CONFIG_WWVB_NTP_SERVER`
+- `CONFIG_WWVB_NTP_POLL_SECONDS`
+- `CONFIG_WWVB_WIFI_POWER_SAVE_OFF`
 - `CONFIG_WWVB_OUTPUT_GPIO`
 - `CONFIG_WWVB_STATUS_LED_GPIO`
 - `CONFIG_WWVB_STATUS_LED_BLINK_HZ`
@@ -173,6 +183,8 @@ Default values from `main/Kconfig`:
 
 - PoP: `abcd1234`
 - NTP server: `pool.ntp.org`
+- Seconds between NTP requests once in sync: `64` (keep it at 64 or more for public servers)
+- Wi-Fi power save off: `yes`
 - WWVB output GPIO: `26`
 - Status LED GPIO: `13`
 - Status LED wait-for-sync blink rate: `8 Hz`
@@ -192,7 +204,8 @@ For example, you can override these defaults in your project's `sdkconfig` with:
 
 Other configuration details that are hardcoded in source:
 
-- SNTP sync wait timeout is `10 seconds`.
+- The NTP client's boot burst (8 requests 2 s apart), reply timeout (`1 s`) and filter size (the last
+  `8` replies) are set in `main/ntp_client.c` and `main/ntp_math.h`.
 - The LEDC duty resolution is `1-bit`, clocked from the 80 MHz APB clock (see [Expected readings](#expected-readings)).
 - The provisioning BLE service UUID is set in `main/main.c`.
 
@@ -247,8 +260,9 @@ First boot behavior:
 
 - If the device is not provisioned, it starts BLE provisioning.
 - After credentials are received and provisioning ends, it connects as a Wi-Fi station.
-- After Wi-Fi connects, it initializes SNTP.
-- After the first SNTP synchronization, it asks for a second, delay-compensated sync and starts transmission at the next whole second.
+- After Wi-Fi connects, it starts the NTP client, which sends 8 requests 2 s apart.
+- About 15 s later it sets the clock from the reply with the shortest round trip and starts
+  transmission at the next whole second.
 
 To clear saved provisioning data and start over:
 
@@ -283,8 +297,9 @@ What exists in the codebase today:
 
 - `test/main/test_main.c` defines codec-focused Unity tests.
 - `test/main/main_under_test.c` includes `main/main.c` directly with macro-based test doubles for timers, GPIO, LEDC, task notify, Wi-Fi, and event groups.
-- There are `56` `TEST_CASE(...)` definitions across those two files, 8 of them for the
-  phase-modulated time code (tagged `[pm]`).
+- `test/main/test_ntp.c` tests the NTP packet handling and sample filter in `main/ntp_math.c`.
+- There are `69` `TEST_CASE(...)` definitions across those three files, 8 of them for the
+  phase-modulated time code (tagged `[pm]`) and 10 for NTP (tagged `[ntp]`).
 - `test/sdkconfig.defaults` turns on `CONFIG_WWVB_TX_WINDOW_ENABLE` and
   `CONFIG_WWVB_PHASE_MODULATION` so the transmit-window and phase-modulation code is built and
   tested, although both are off by default in the firmware.
@@ -310,7 +325,11 @@ Coverage areas in the current tests:
 - `BuildWWVBFrame()` rollover behavior
 - `TimerSecond_ISR()` symbol timing, re-arming to the next whole second, slot taken from system time,
   frame swap or rebuild at the minute boundary (including a tick a few ms early), and duplicate ticks
-- `SNTP_callback()` first sync, and a mid-minute resync that leaves the slot sequence unchanged
+- `SNTP_callback()` first sync, a resync before the first tick, and a mid-minute resync that leaves
+  the slot sequence unchanged
+- NTP requests and replies: the request format, timestamp conversion (including the 2036 NTP era
+  rollover), rejecting bad, stale and kiss-o'-death replies, the RFC 4330 offset and round trip,
+  and picking the best of the recent samples
 - The transmit window: wrap past midnight and its edges, daylight saving time, the on-demand period
   after boot, a stale SNTP sync, and the tick holding the carrier off while keeping the frames in step
 - Provisioning service name formatting
@@ -328,14 +347,23 @@ like this:
   takes the slot as `second % 60`. A tick a few ms early or late still sends the right symbol, and
   after an SNTP resync moves the clock, the next tick simply lands on the corrected second. A tick
   that maps to a second already sent (the clock stepped back) is skipped.
-- lwIP's SNTP client is built with `SNTP_COMP_ROUNDTRIP=1` (set in the top-level
-  `CMakeLists.txt`), so it corrects for network delay. lwIP skips that correction at the very first
-  sync, when the clock still reads 1970, so the firmware asks for a second sync immediately after the
-  first.
+- System time comes from the firmware's own SNTP client (`main/ntp_client.c`), not lwIP's. Each
+  reply gives the RFC 4330 offset, which corrects for network delay but is wrong by half the
+  difference between the uplink and downlink delay. Over Wi-Fi that difference is sometimes large,
+  and it shows up as a long round trip. So the client keeps the last 8 replies and sets the clock
+  from the one whose error can be largest by the least: half its round trip, plus 15 ppm of drift
+  for each second since it was taken. Until the first sync it sends 8 requests 2 s apart (as ntpd's
+  `iburst`); after that, one every `CONFIG_WWVB_NTP_POLL_SECONDS` (64 s). It sets the clock only
+  from a reply newer than the last one it used.
+- Wi-Fi power save is off once provisioning is done (`CONFIG_WWVB_WIFI_POWER_SAVE_OFF`). In
+  modem-sleep the access point holds the reply until the station next wakes, which delays it in one
+  direction only.
 
 The `HEALTH` line reports the tick timing: `off` and `maxOff` are how late (or early, if negative)
 the tick ran against system time, `dup` counts skipped duplicate ticks, `rebuilt` counts frames built
-at the tick instead of swapped in, and `step` is how far the last SNTP resync moved system time.
+at the tick instead of swapped in, `step` is how far the last SNTP resync moved system time, and
+`rtt` is the round trip of the NTP reply it used. Every reply is also logged, as
+`NTP reply: rtt N us, clock N us from it`.
 
 ### Measured against GPS
 
@@ -347,7 +375,8 @@ WWVB second started before the GPS second.
 |---|---|
 | Before #72: free-running 1 s timer, phase set once at the first sync | +47 ms |
 | Re-armed tick, SNTP without delay compensation | +9.5 ms, +8.9 ms |
-| Re-armed tick, SNTP with delay compensation (current) | −7.9, −5.5, −1.5, −4.4 ms; on later boots −15.6 and −26.6 ms |
+| Re-armed tick, lwIP SNTP with delay compensation | −7.9, −5.5, −1.5, −4.4 ms; on later boots −15.6 and −26.6 ms |
+| Own SNTP client, shortest round trip of the last 8, power save off (current) | 4 boots, 6 min each: −7.4, −2.2, −1.4, +2.3 ms average; all readings −9.4 to +4.2 ms |
 
 ![Carrier drop 23 ms before the GPS PPS edge, at 5 ms/div](images/WWVBDropVsPPS.png)
 
@@ -358,13 +387,21 @@ WWVB second started 23 ms early.*
 
 - The tick itself runs 0.13–0.17 ms after the whole second of system time, so almost all of the
   remaining error is in system time, which comes from SNTP over Wi-Fi.
-- With the resync interval cut to 15 s for testing, consecutive syncs mostly moved the clock by less
-  than ±7 ms, with occasional outliers of −49 ms and +77 ms.
-- So far the second has always started early, by 1.5 to 27 ms depending on the boot. The cause isn't
-  known yet. SNTP's delay compensation assumes the network delay is the same in both directions,
-  which may not hold over Wi-Fi. Expect the second to be within about 30 ms of UTC.
-- Over 13 resyncs in that test, every frame decoded correctly and no second was skipped or sent
-  twice.
+- With lwIP's SNTP client the second always started early, by 1.5 to 27 ms depending on the boot.
+  Logging lwIP's timestamps showed why. The first delay-compensated sync after boot usually had a
+  request that took 100–230 ms longer to reach the server than the reply took to come back, which
+  set the clock 40–60 ms ahead. lwIP uses each reply on its own and can't tell a bad one from a good
+  one. Wi-Fi modem sleep added scatter of its own: forcing a sync every 20 s, each one set the clock
+  somewhere from −29 to +73 ms with power save on, and −11 to +14 ms with it off.
+- The bad replies all had long round trips, which is what the firmware's own client filters on. In
+  the four boots in the table, the boot bursts included replies at 200–337 ms round trip and the
+  client used the shortest instead (74–184 ms, depending on which pool server it drew). Later
+  replies that would have moved the clock by up to 19 ms were skipped for the same reason.
+- Between corrections the clock drifts with the board crystal, about +12 ppm here (the drop moves
+  later by about 0.7 ms a minute). With the default 64 s poll, the client corrects it at least once
+  every 8 replies, so this stays within a few ms.
+- With lwIP and the resync interval cut to 15 s for testing, every frame decoded correctly over 13
+  resyncs, and no second was skipped or sent twice.
 - A radio-controlled clock only resolves whole seconds, so any of these errors is invisible on the
   clock.
 
@@ -597,7 +634,8 @@ limits when it's on.
 
 - Check for `got ip:` in the serial log before expecting SNTP to succeed.
 - Verify outbound access to the host configured by `CONFIG_WWVB_NTP_SERVER`.
-- The code waits up to `10` seconds for the first SNTP synchronization attempt.
+- Each NTP reply is logged as `NTP reply: rtt N us`. If there are none, look for
+  `No NTP reply within 1000 ms` or `Could not look up`; the client keeps retrying every few seconds.
 - Transmission does not start until the first SNTP synchronization; the log then shows `WWVB transmission starts in N ms`.
 
 ### No WWVB output on the GPIO pin
