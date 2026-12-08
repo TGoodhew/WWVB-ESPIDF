@@ -5,7 +5,34 @@
   Every daylight savings change I need to cycle my atomic clocks through this corner to get them updated. The goal of this emulator is to grab the current
   time via NTP and then create a local signal that my clocks can sync to.
 
-  Change log:
+  How WWVB works, in brief
+  ------------------------
+  WWVB (Fort Collins, Colorado) broadcasts a 60 kHz carrier. Each second it lowers the carrier at
+  the start of the second and restores it later in the second; how long it stays low carries one
+  symbol: 0.2 s for a 0, 0.5 s for a 1, and 0.8 s for a marker. Sixty symbols (one minute) make a
+  frame that gives the UTC minute, hour, day of year, year, and daylight-saving-time flags. A
+  radio-controlled clock times those low periods to read the frame.
+
+  How this firmware works
+  -----------------------
+  1. app_main() starts Wi-Fi. On first boot, BLE provisioning gets the network name and password
+     from Espressif's phone app (SetupWiFi(), wifi_event_handler()).
+  2. Once Wi-Fi is up, SetupSNTP() starts the NTP client (ntp_client.c). It sets the ESP32's
+     system time to UTC and keeps it there.
+  3. The first time it does, SNTP_callback() starts the second tick (TimerSecond_ISR()). The tick
+     fires on every whole second of system time and calls TransmitSecond(), which drops the
+     carrier and starts the carrier-restore timer (TimerSignalReenable_ISR()) for 0.2, 0.5 or 0.8 s.
+  4. The 60 symbols for each minute come from BuildWWVBFrame() (bit layout in wwvb_codec.c).
+     Two buffers are used: the tick reads the "active" frame while FrameBuilderTask() fills the
+     "staging" frame for the next minute, and they're swapped at second 0.
+  5. The 60 kHz carrier itself is hardware PWM from the LEDC peripheral (Setup60KHzOutput()). The
+     code only switches its duty between 50% (full carrier) and 0% (output held low).
+
+  A note on names: functions ending in _ISR here are esp_timer callbacks. ESP-IDF runs them in its
+  high-priority esp_timer task, not in a hardware interrupt, so they may call ESP-IDF functions
+  such as logging and LEDC. They should still be short, because every timer shares that task.
+
+  Change log (later changes are in the git history and README.md):
 
     0.1   Deploy default ESP32 app using ESP-IDF only
     0.2   Create a first version using the code generation from https://www.instructables.com/WWVB-radio-time-signal-generator-for-ATTINY45-or-A/
@@ -37,9 +64,13 @@
 #include "wwvb_codec.h"
 #include "ntp_client.h"
 
+// Debug output: prints each transmitted symbol (0, 1 or M) to the serial console as it is sent,
+// and the current time at the end of each minute. Comment this out for a quieter log.
 #define WWVBDEBUG
 
-// Compile-time validation: warn if using default PoP in non-debug builds
+// Compile-time reminder in non-debug builds (WWVBDEBUG commented out) to change the BLE
+// provisioning proof-of-possession from its default. The preprocessor can't compare strings, so
+// this prints in every non-debug build, whether or not CONFIG_WWVB_WIFI_POP has been changed.
 #if !defined(WWVBDEBUG) && defined(CONFIG_WWVB_WIFI_POP)
 #if __cplusplus
 #warning "Using default PoP ('abcd1234') for production build. Change CONFIG_WWVB_WIFI_POP for security."
@@ -73,7 +104,8 @@
 #define WWVB_PHASE_OFFSET WWVB_FRAME_SLOTS
 #define WWVB_FRAME_BYTES (2 * WWVB_FRAME_SLOTS)
 
-// Function Prototypes - I wanted to keep this as a single file if people wanted to grab it and drop it into their projects
+// Function prototypes for this file. The frame encoding is in wwvb_codec.c and the NTP client in
+// ntp_client.c and ntp_math.c.
 void TimerSignalReenable_ISR(void *param);
 void ZeroCarrier();
 void TimerSecond_ISR(void *param);
@@ -102,16 +134,22 @@ void Setup60KHzOutput();
 void SNTP_callback(const struct timeval *tv, int64_t rtt_us);
 void HealthCheck_ISR();
 
-// WWVB related
+// Settings from menuconfig (main/Kconfig), copied into typed constants
 static const char *ntpServer = CONFIG_WWVB_NTP_SERVER;
 static const gpio_num_t status_led_gpio = (gpio_num_t)CONFIG_WWVB_STATUS_LED_GPIO;
 static const gpio_num_t wwvb_output_gpio = (gpio_num_t)CONFIG_WWVB_OUTPUT_GPIO;
 static const uint32_t wwvb_carrier_freq_hz = (uint32_t)CONFIG_WWVB_CARRIER_FREQ_HZ;
 static const int wifi_retry_limit = CONFIG_WWVB_WIFI_RETRY_LIMIT;
+// The LED timers toggle the LED, so they run at twice the blink rate: one toggle per half cycle.
 static const uint64_t status_led_blink_period_us = 1000000ULL / (2ULL * (uint64_t)CONFIG_WWVB_STATUS_LED_BLINK_HZ);
 #if CONFIG_WWVB_STATUS_HEARTBEAT_ENABLE
 static const uint64_t status_heartbeat_period_us = 1000000ULL / (2ULL * (uint64_t)CONFIG_WWVB_STATUS_HEARTBEAT_HZ);
 #endif
+
+// Frame double buffering. The second tick reads the symbol for each second from the "active"
+// buffer, while FrameBuilderTask() writes the next minute's frame into the "staging" buffer. At
+// second 0 of the new minute the tick swaps the two pointers, so the tick never reads a
+// half-written frame and never has to wait for one to be built.
 uint8_t WWVBBufferA[WWVB_FRAME_BYTES] = {0};
 uint8_t WWVBBufferB[WWVB_FRAME_BYTES] = {0};
 uint8_t *activeWWVBBuffer = WWVBBufferA;
@@ -125,6 +163,7 @@ volatile time_t builderTargetMinute = -1;
 volatile uint8_t slot = 0;
 // Last second transmitted, so a duplicate tick after a clock step is ignored.
 volatile time_t lastTransmittedSecond = -1;
+// True once FrameBuilderTask() has finished writing the staging buffer.
 volatile bool stagingFrameReady = false;
 // Set by the first SNTP sync. Later syncs only correct system time; the ticks follow it.
 volatile bool transmissionStarted = false;
@@ -132,20 +171,23 @@ volatile bool transmissionStarted = false;
 static bool txAllowed = true;
 // Carrier phase (LEDC hpoint) the restore timer applies when it brings the carrier back this second.
 static volatile uint32_t restoreHpoint = WWVB_HPOINT_NORMAL;
+// FrameBuilderTask(), which the second tick wakes with a task notification.
 TaskHandle_t frameBuilderTaskHandle = NULL;
 
 // Slot at which the frame builder is asked to build the next minute's frame.
 #define WWVB_BUILD_NEXT_FRAME_SLOT 30
 
-// WiFi Provisioning
-bool is_provisioned = false;
-bool provisioning_in_progress = false;
-int s_retry_num = 0;
+// Wi-Fi and BLE provisioning state
+bool is_provisioned = false;            // Wi-Fi credentials are already stored in NVS
+bool provisioning_in_progress = false;  // BLE provisioning is running; don't connect yet
+int s_retry_num = 0;                    // reconnect attempts since the last successful connection
+// FreeRTOS event group app_main() waits on. The event handler sets WIFI_CONNECTED_BIT when an IP
+// address is assigned, and WIFI_FAIL_BIT when it has run out of reconnect attempts.
 EventGroupHandle_t s_wifi_event_group;
 const int WIFI_CONNECTED_BIT = BIT0;
 const int WIFI_FAIL_BIT = BIT1;
 
-// Error recovery types
+// Wi-Fi connection state, reported as st= in the HEALTH log line (0, 1 or 2)
 typedef enum
 {
     WIFI_STATE_DISCONNECTED = 0,
@@ -153,22 +195,25 @@ typedef enum
     WIFI_STATE_CONNECTED
 } wifi_state_t;
 
+// Counters and timings reported once a minute in the HEALTH log line (HealthCheck_ISR()). The
+// timestamps and periods are on the esp_timer clock (time since boot), which never jumps when SNTP
+// corrects system time.
 typedef struct
 {
     uint64_t uptime_sec;
-    uint32_t frames_generated;
-    uint32_t frames_swapped;
+    uint32_t frames_generated;     // frames built, by the builder task or at the tick
+    uint32_t frames_swapped;       // staged frames swapped in at second 0
     uint32_t wifi_disconnects;
-    uint32_t wifi_reconnects;
-    uint32_t sntp_syncs;
-    int64_t last_sync_time_ms;
+    uint32_t wifi_reconnects;      // times an IP address was obtained after being disconnected
+    uint32_t sntp_syncs;           // times the NTP client set system time
+    int64_t last_sync_time_ms;     // when it last did (used by the transmit window's age check)
     int64_t last_frame_generated_ms;
     int64_t last_frame_swapped_ms;
-    int64_t last_second_tick_us;
-    int64_t last_second_period_us;
-    int64_t max_second_jitter_us;
-    int64_t last_minute_period_us;
-    int64_t max_minute_drift_us;
+    int64_t last_second_tick_us;   // when the last tick ran
+    int64_t last_second_period_us; // time between the last two ticks (should be about 1,000,000)
+    int64_t max_second_jitter_us;  // largest difference of that period from 1 s
+    int64_t last_minute_period_us; // time between the last two second-0 ticks (about 60,000,000)
+    int64_t max_minute_drift_us;   // largest difference of that period from 60 s
     int64_t last_tick_offset_us;   // tick time minus the whole second it was meant for (system time)
     int64_t max_tick_offset_us;    // largest absolute tick offset seen
     int64_t last_sntp_step_us;     // how far the last SNTP resync moved system time
@@ -177,30 +222,38 @@ typedef struct
     uint32_t duplicate_ticks;      // ticks skipped because their second was already transmitted
 } runtime_metrics_t;
 
-// WiFi state machine
 static wifi_state_t wifi_state = WIFI_STATE_DISCONNECTED;
 static runtime_metrics_t runtime_metrics = {0};
+
+// esp_timer software timers, created in SetupTimers(). esp_timer counts in microseconds from the
+// same crystal as the rest of the chip; its callbacks run in ESP-IDF's esp_timer task.
 
 // Restores full carrier 200, 500 or 800 ms into each second
 esp_timer_handle_t TimerCarrierRestore = NULL;
 
 // Second tick: a one-shot re-armed every second for the next whole second of system time
 esp_timer_handle_t TimerSecond = NULL;
+// Fast status LED blink while waiting for the first SNTP sync
 esp_timer_handle_t TimerSyncWait = NULL;
 
 #if CONFIG_WWVB_STATUS_HEARTBEAT_ENABLE
+// Slow status LED blink once the time is set and transmission has started
 esp_timer_handle_t TimerHeartbeat = NULL;
 #endif
 
-// 60KHz output
+// LEDC channel driving the 60 kHz carrier on CONFIG_WWVB_OUTPUT_GPIO (set up in Setup60KHzOutput())
 ledc_channel_config_t ledc_channel;
 
+// Entry point, called by ESP-IDF once the chip has booted. It sets everything up in order, then
+// idles: from then on the work is done by timers, the frame builder task and the NTP client task.
 void app_main(void)
 {
+    // Unbuffered stdout, so each debug symbol appears on the serial console as it's sent.
     setvbuf(stdout, NULL, _IONBF, 0);
 
     ESP_LOGI("GPIO", "Configuring GPIO");
 
+    // Status LED: blinks fast while waiting for the time, then slowly as a heartbeat.
     gpio_reset_pin(status_led_gpio);
     gpio_set_direction(status_led_gpio, GPIO_MODE_OUTPUT);
 
@@ -236,7 +289,8 @@ void app_main(void)
 
     ESP_LOGI("NVS", "Initializing NVS partition");
 
-    /* Initialize NVS partition */
+    /* Initialize NVS (non-volatile storage, a key-value store in flash). Wi-Fi keeps its
+     * calibration data and the provisioned network name and password there. */
     esp_err_t ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         /* NVS partition was truncated
@@ -251,6 +305,8 @@ void app_main(void)
 
     SetupWiFi();
 
+    // Block here until wifi_event_handler() reports an IP address. On a first boot that includes
+    // BLE provisioning, so it can take minutes. If Wi-Fi never connects, the firmware stays here.
     ESP_LOGI("WiFi", "Waiting for WiFi connection before SNTP initialization");
     xEventGroupWaitBits(s_wifi_event_group,
                         WIFI_CONNECTED_BIT,
@@ -260,6 +316,8 @@ void app_main(void)
 
     ESP_LOGI("SNTP", "WWVB buffers will be initialized after SNTP sync");
 
+    // Frame builder task: sleeps until the second tick asks it for the next minute's frame.
+    // 4096-byte stack, priority 5 (above idle, below the NTP client and esp_timer tasks).
     xTaskCreatePinnedToCore(FrameBuilderTask,
                             "WWVBFrameBuilder",
                             4096,
@@ -270,22 +328,25 @@ void app_main(void)
 
     ESP_LOGI("SNTP", "Initializing Timers");
 
-    SetupTimers();
+    SetupTimers(); // created, not started: SNTP_callback() starts the second tick
 
     ESP_LOGI("SNTP", "Initializing Signal Output");
 
-    Setup60KHzOutput();
+    Setup60KHzOutput(); // output held low until the first SNTP sync
 
     ESP_LOGI("SNTP", "Initializing SNTP");
 
     SetupSNTP();
 
+    // Nothing left for this task to do; everything else is driven by timers and other tasks.
     while (1)
     {
         vTaskDelay(1000 / portTICK_PERIOD_MS);
     }
 }
 
+// Start the fast "waiting for time" LED blink and the NTP client. The client calls
+// SNTP_callback() each time it sets system time.
 void SetupSNTP()
 {
     // Toggle every half-cycle to achieve configured full-cycle blink rate.
@@ -299,7 +360,10 @@ void SetupSNTP()
 static int64_t lastTickSystemUs = 0;
 static int64_t lastTickTimerUs = 0;
 
-// Called by the NTP client each time it sets system time.
+// Called by the NTP client (from its own task) each time it sets system time, with the time it set
+// and the round trip of the NTP reply it used. The first call starts transmission; later calls only
+// record how far the clock moved. Between replies the client also nudges system time once a second
+// to correct the crystal's frequency error; those small corrections don't call this.
 void SNTP_callback(const struct timeval *tv, int64_t rtt_us)
 {
     runtime_metrics.sntp_syncs++;
@@ -317,6 +381,8 @@ void SNTP_callback(const struct timeval *tv, int64_t rtt_us)
             ESP_LOGI("SNTP", "SNTP resync before the first tick (rtt %lld us)", rtt_us);
             return;
         }
+        // The step is the new system time minus what system time would have been without the
+        // resync: system time at the last tick plus the esp_timer time elapsed since then.
         int64_t synced_us = (int64_t)tv->tv_sec * 1000000LL + (int64_t)tv->tv_usec;
         int64_t predicted_us = lastTickSystemUs + (esp_timer_get_time() - lastTickTimerUs);
         runtime_metrics.last_sntp_step_us = synced_us - predicted_us;
@@ -325,9 +391,11 @@ void SNTP_callback(const struct timeval *tv, int64_t rtt_us)
         return;
     }
 
-    ESP_LOGI("SNTP", "SNTP Syncronized (rtt %lld us)", rtt_us);
+    // First sync: system time is now UTC, so transmission can start.
+    ESP_LOGI("SNTP", "SNTP Synchronized (rtt %lld us)", rtt_us);
     transmissionStarted = true;
 
+    // Stop the fast "waiting" blink and switch to the heartbeat.
     if (esp_timer_is_active(TimerSyncWait))
         ESP_ERROR_CHECK(esp_timer_stop(TimerSyncWait));
     ESP_ERROR_CHECK(gpio_set_level(status_led_gpio, 0));
@@ -346,6 +414,9 @@ void SNTP_callback(const struct timeval *tv, int64_t rtt_us)
     ESP_ERROR_CHECK(esp_timer_start_once(TimerSecond, first_tick_us));
 }
 
+// Bring up the network stack and Wi-Fi. If no Wi-Fi credentials are stored yet, start BLE
+// provisioning so they can be sent from Espressif's phone app; otherwise connect straight away.
+// Either way the result arrives later, as events handled by wifi_event_handler().
 void SetupWiFi()
 {
     /* Initialize TCP/IP */
@@ -396,10 +467,12 @@ void SetupWiFi()
         const char *pop = CONFIG_WWVB_WIFI_POP;
 
         /* This is the structure for passing security parameters
-         * for the protocomm security 1.
+         * for the protocomm security 1. For Security 1 it is just the PoP string.
          */
         network_prov_security1_params_t *sec_params = pop;
 
+        /* 128-bit UUID of the BLE GATT service the provisioning app looks for (the value from
+         * Espressif's provisioning example). */
         uint8_t custom_service_uuid[] = {
             /* LSB <---------------------------------------
              * ---------------------------------------> MSB */
@@ -439,9 +512,16 @@ void SetupWiFi()
     }
 }
 
+// Handles Wi-Fi, IP and provisioning events from ESP-IDF's default event loop (registered in
+// SetupWiFi()). It runs in the event loop task. In order, a normal boot sees:
+//   WIFI_EVENT_STA_START      Wi-Fi started: connect (unless provisioning is still running)
+//   IP_EVENT_STA_GOT_IP       connected with an IP address: wake app_main() via the event group
+//   WIFI_EVENT_STA_DISCONNECTED  lost the connection: try again, up to CONFIG_WWVB_WIFI_RETRY_LIMIT
+//                             times in a row. After that it stops trying until the next reset.
+// A first boot also sees the NETWORK_PROV_EVENT provisioning events before connecting.
 static void wifi_event_handler(void* arg, esp_event_base_t event_base, int32_t event_id, void* event_data)
 {
-    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) 
+    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START)
     {
         /* Only attempt to connect if provisioning is complete */
         if (!provisioning_in_progress)
@@ -544,6 +624,8 @@ static void KeepWiFiAwake(void)
 #endif
 }
 
+// Log the current UTC time and DST state (called at the end of each minute when WWVBDEBUG is on).
+// "DST: ON" is the DST status at the end of today's UTC day, the value sent in bit 57.
 void LogCurrentTime()
 {
     time_t rawtime;
@@ -575,6 +657,10 @@ void LogCurrentTime()
 // Build the complete frame transmitted during the UTC minute that starts at minuteStart
 // (seconds since the epoch, a multiple of 60). The minute is explicit, so the result doesn't
 // depend on when the builder happens to run.
+// signal must hold WWVB_FRAME_BYTES: signal[0..59] gets the amplitude symbols (0, 1, or 2 for a
+// marker) and signal[60..119] the phase bits, which stay 0 unless CONFIG_WWVB_PHASE_MODULATION is on.
+// WWVB sends the time at the start of the minute being transmitted, so this frame is the time at
+// minuteStart: the frame sent from 12:34:00 to 12:34:59 says 12:34.
 void BuildWWVBFrame(time_t minuteStart, uint8_t *signal)
 {
     struct tm utcTime;
@@ -602,6 +688,8 @@ void BuildWWVBFrame(time_t minuteStart, uint8_t *signal)
 #endif
 }
 
+// Create the esp_timer timers. None is started here: SetupSNTP() starts the wait blink, and the
+// first SNTP sync starts the second tick and the heartbeat.
 void SetupTimers()
 {
     // Second tick (one-shot, re-armed by each tick for the next whole second)
@@ -616,7 +704,7 @@ void SetupTimers()
         .name = "Carrier Restore"};
     ESP_ERROR_CHECK(esp_timer_create(&timer_restore_config, &TimerCarrierRestore));
 
-    // Setup timer to blink red LED at 8 Hz while waiting for SNTP sync
+    // Status LED blink while waiting for the first SNTP sync (CONFIG_WWVB_STATUS_LED_BLINK_HZ)
     const esp_timer_create_args_t timer_wait_sync_config = {
         .callback = &TimerSyncWait_ISR,
         .name = "Wait Sync Timer"};
@@ -631,6 +719,7 @@ void SetupTimers()
 #endif
 }
 
+// Toggle the status LED (periodic, while waiting for the first SNTP sync).
 void TimerSyncWait_ISR(void *param)
 {
     (void)param;
@@ -640,6 +729,7 @@ void TimerSyncWait_ISR(void *param)
 }
 
 #if CONFIG_WWVB_STATUS_HEARTBEAT_ENABLE
+// Toggle the status LED (periodic, once transmission has started).
 void TimerHeartbeat_ISR(void *param)
 {
     (void)param;
@@ -653,6 +743,8 @@ void TimerHeartbeat_ISR(void *param)
 // second's phase. The phase changes only here, while the carrier is off, so the flip is clean; the
 // receiver reads the phase from the full-power part (NIST puts the flip 100 ms into the second,
 // which is always inside our 200-800 ms off period).
+// IRAM_ATTR places the function in internal RAM rather than flash, so it runs without waiting on
+// the flash cache.
 void IRAM_ATTR TimerSignalReenable_ISR(void *param)
 {
     (void)param;
@@ -674,6 +766,8 @@ static int64_t UsecUntilSecond(const struct timeval *now, time_t second)
 }
 
 // Second tick. Fires at each whole second of system time (UTC once SNTP has synchronized).
+// It re-arms itself, sends this second's symbol (TransmitSecond()), then updates the timing
+// figures for the HEALTH line.
 void TimerSecond_ISR(void *param)
 {
     (void)param;
@@ -698,6 +792,7 @@ void TimerSecond_ISR(void *param)
 
     TransmitSecond(second);
 
+    // How far from the whole second (by system time) this tick ran: positive when late.
     int64_t tick_offset_us = ((int64_t)(now.tv_sec - second) * 1000000LL) + (int64_t)now.tv_usec;
     int64_t abs_tick_offset_us = (tick_offset_us < 0) ? -tick_offset_us : tick_offset_us;
     runtime_metrics.last_tick_offset_us = tick_offset_us;
@@ -706,6 +801,8 @@ void TimerSecond_ISR(void *param)
     lastTickSystemUs = ((int64_t)now.tv_sec * 1000000LL) + (int64_t)now.tv_usec;
     lastTickTimerUs = now_us;
 
+    // Tick-to-tick period on the esp_timer clock. It differs from 1 s by the crystal correction
+    // (about 10 us) and by any SNTP step, so maxJit records the largest step as well as jitter.
     if (runtime_metrics.last_second_tick_us != 0)
     {
         int64_t second_period_us = now_us - runtime_metrics.last_second_tick_us;
@@ -786,6 +883,8 @@ void TransmitSecond(time_t second)
     if (esp_timer_is_active(TimerCarrierRestore))
         ESP_ERROR_CHECK(esp_timer_stop(TimerCarrierRestore));
 
+    // The carrier is already low (ZeroCarrier() above). Start the restore timer to bring it back
+    // after this symbol's reduced-carrier time, in this second's phase.
     if (allowed)
     {
         uint8_t symbol = activeWWVBBuffer[s];
@@ -869,12 +968,17 @@ bool TransmitAllowed(time_t second)
 #endif
 }
 
+// FreeRTOS task that builds the next minute's frame into the staging buffer. It sleeps until the
+// second tick sets builderTargetMinute and notifies it (from slot 30), so the frame is ready well
+// before it is swapped in at slot 0. Building calls mktime() several times for the DST and leap
+// year flags; doing it here keeps that work out of the time-critical tick.
 void FrameBuilderTask(void *param)
 {
     (void)param;
 
     while (1)
     {
+        // Sleep until notified; pdTRUE clears the notification count on waking.
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         time_t target = builderTargetMinute;
         stagingFrameReady = false;
@@ -886,6 +990,21 @@ void FrameBuilderTask(void *param)
     }
 }
 
+// Log the once-a-minute HEALTH line (called from the tick at slot 59). Fields, in order:
+//   Up        seconds since boot
+//   Frm       gen: frames built; sw: staged frames swapped in; rebuilt: frames built at the tick
+//             because none was staged (1 at start-up is normal); genAge/swAge: ms since the last
+//             build/swap (-1 if never)
+//   Tick      last: last tick-to-tick period; maxJit: largest difference from 1 s;
+//             off/maxOff: how late (negative: early) the last/worst tick ran against system time;
+//             dup: ticks skipped because their second had already been sent
+//   Min       last: last minute period; maxDrift: largest difference from 60 s
+//   WiFi      dis: disconnects; con: connections; st: state (0 disconnected, 1 connecting,
+//             2 connected)
+//   SNTP      syn: times the NTP client set the clock; step: how far the last one moved it;
+//             rtt: round trip of the NTP reply it used; freq: the crystal correction in parts per
+//             billion (positive when the board clock runs slow)
+// All times are in microseconds unless the field ends in ms or sec.
 void HealthCheck_ISR()
 {
     int64_t now_ms = esp_timer_get_time() / 1000;
@@ -916,12 +1035,17 @@ void HealthCheck_ISR()
              (long)ntp_client_frequency_ppb());
 }
 
+// Drop the carrier: LEDC duty 0 holds the output pin low (driven, not floating).
 void ZeroCarrier()
 {
     ESP_ERROR_CHECK(ledc_set_duty(ledc_channel.speed_mode, ledc_channel.channel, WWVB_DUTY_REDUCED));
     ESP_ERROR_CHECK(ledc_update_duty(ledc_channel.speed_mode, ledc_channel.channel));
 }
 
+// Set up the LEDC (LED control) peripheral as a 60 kHz square-wave generator on the output pin.
+// LEDC is the ESP32's hardware PWM: a timer sets the frequency and a channel sets the duty and the
+// pin. Once configured it runs with no CPU involvement; the firmware only changes the duty (and,
+// for phase modulation, the hpoint) to key the carrier.
 void Setup60KHzOutput()
 {
     ledc_timer_config_t ledc_timer = {
@@ -945,6 +1069,8 @@ void Setup60KHzOutput()
     ESP_ERROR_CHECK(ledc_channel_config(&ledc_channel));
 }
 
+// BLE name the device advertises while provisioning: PROV_ plus the last three bytes of the Wi-Fi
+// MAC address in hex (for example PROV_A1B2C3), so several boards can be told apart.
 static void get_device_service_name(char *service_name, size_t max)
 {
     uint8_t eth_mac[6];
@@ -954,11 +1080,14 @@ static void get_device_service_name(char *service_name, size_t max)
              ssid_prefix, eth_mac[3], eth_mac[4], eth_mac[5]);
 }
 
-// The following is AI generated code
-// This should be checked to see if it is actually works as expected
-// I just needed something quick to fill this DST calc
+// ---- Daylight saving time (US rule) ----
+// WWVB doesn't send local time; it sends UTC plus two DST bits, and the clock applies its own time
+// zone. The bits follow the US rule since 2007: DST starts on the second Sunday in March and ends
+// on the first Sunday in November, at 2 AM local time. Days are 1-based days of the year (1 January
+// is day 1). The unit tests check these functions against known dates from 2023 to 2026.
 
-// Function to calculate the start and end days for DST in a given year
+// The days of the year DST starts and ends in the given year.
+// mktime() fills in tm_wday (day of the week) and tm_yday (day of the year) for a date.
 void calculateDSTDays(int year, int *startDay, int *endDay)
 {
     struct tm date = {0};
@@ -969,6 +1098,8 @@ void calculateDSTDays(int year, int *startDay, int *endDay)
     date.tm_mday = 1;  // March 1st
     date.tm_hour = 12; // Noon, so a local DST change (TZ is set for the transmit window) cannot move the day
     mktime(&date);
+    // tm_wday is 0 for Sunday. If 1 March is a Sunday, that's the first; otherwise the first
+    // Sunday is (7 - tm_wday) days later, on the (8 - tm_wday)th.
     int firstSundayMarch = (date.tm_wday == 0) ? 1 : (8 - date.tm_wday);
     date.tm_mday = firstSundayMarch + 7; // Second Sunday
     mktime(&date);
@@ -984,7 +1115,9 @@ void calculateDSTDays(int year, int *startDay, int *endDay)
     *endDay = date.tm_yday + 1; // 1-based day-of-year
 }
 
-// Function to check if the current day is within DST period
+// DST status at the end of the given UTC day (24:00 UTC), which is the value WWVB sends in bit 57.
+// On the start day it is already on, and on the end day already off, because the change happens at
+// 2 AM local time, which is before 24:00 UTC everywhere in the US.
 bool isDaylightSavingTime(int year, int daysPassed)
 {
     int startDay, endDay;

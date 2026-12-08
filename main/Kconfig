@@ -26,9 +26,10 @@ menu "WWVB Emulator Configuration"
             2 s apart. After that it sends one request this often. It keeps the
             last 8 replies and sets the clock from the one with the shortest
             round trip, since a slow round trip usually means the delay was
-            uneven and that reply would set the clock wrong. The board crystal
-            drifts by about 12 ppm (about 40 ms an hour), so frequent requests
-            keep the WWVB seconds on time. Public servers such as pool.ntp.org
+            uneven and that reply would set the clock wrong. Between replies
+            the client corrects for the board crystal's frequency error (about
+            10 ppm, or 36 ms an hour, on the board measured), so polling more
+            often gives little benefit. Public servers such as pool.ntp.org
             ask clients not to poll more often than every 64 s; go lower only
             with your own NTP server.
 
@@ -40,7 +41,8 @@ menu "WWVB Emulator Configuration"
             provisioning has finished. In the default modem-sleep mode the access
             point can hold an SNTP reply until the station next wakes, which sets
             the clock, and so the WWVB second, up to about 70 ms out at each sync.
-            With power save off it stays within about 15 ms. The cost is higher
+            With power save off it stayed within about 15 ms (measured with
+            lwIP's SNTP client, before the firmware had its own). The cost is higher
             current draw while connected (the radio no longer sleeps between
             beacons). Turn this off only for battery-powered builds where power
             matters more than timing.
@@ -91,6 +93,9 @@ menu "WWVB Emulator Configuration"
         default 60000
         help
             LEDC carrier frequency in Hz. WWVB nominal carrier is 60000 Hz.
+            The LEDC divider can only approximate it: 60000 gives 59,999.88 Hz
+            plus the board crystal's error (see "Expected readings" in
+            README.md).
 
     config WWVB_CARRIER_TEST
         bool "Continuous carrier for frequency measurement"
@@ -124,7 +129,9 @@ menu "WWVB Emulator Configuration"
         default 10
         help
             Number of reconnect attempts after a WiFi disconnect before
-            setting WIFI_FAIL_BIT.
+            setting WIFI_FAIL_BIT. The count restarts each time the device
+            connects. Once the attempts run out, the firmware stops trying
+            to reconnect until it is reset.
 
     config WWVB_TX_WINDOW_ENABLE
         bool "Transmit only in a nightly window (neighbour courtesy)"

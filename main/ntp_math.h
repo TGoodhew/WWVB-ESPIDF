@@ -1,5 +1,9 @@
-// NTP packet handling and sample selection for the firmware's own SNTP client (RFC 4330).
-// Pure functions with no ESP-IDF dependencies, so they can be unit tested.
+// NTP packet handling, sample selection and the crystal frequency model for the firmware's own
+// SNTP client (RFC 4330). Pure functions with no ESP-IDF dependencies, so they can be unit tested
+// (test/main/test_ntp.c). ntp_math.c explains how an NTP exchange measures the time.
+//
+// Units: times are int64_t microseconds. "local" times are on the esp_timer clock (microseconds
+// since boot); "utc" times are Unix time (microseconds since 1970-01-01 00:00 UTC).
 #pragma once
 
 #include <stdbool.h>
@@ -53,11 +57,12 @@ typedef struct
     int64_t rtt_us; // round trip, less the time the server held the request
 } ntp_sample_t;
 
+// The last NTP_FILTER_SIZE samples, as a ring buffer.
 typedef struct
 {
     ntp_sample_t samples[NTP_FILTER_SIZE];
-    int count;
-    int next;
+    int count; // samples held, up to NTP_FILTER_SIZE
+    int next;  // index the next sample is written to
 } ntp_filter_t;
 
 // Model of UTC against the local clock: the last sample used, and how much faster UTC runs than
@@ -65,9 +70,9 @@ typedef struct
 // time is kept on this model, so it doesn't drift with the crystal.
 typedef struct
 {
-    bool set;
-    int64_t local_us;       // the last sample used
-    int64_t utc_us;
+    bool set;               // false until the first sample has been used
+    int64_t local_us;       // the last sample used: local time...
+    int64_t utc_us;         // ...and UTC at that local time
     int64_t first_local_us; // the first sample used, for the time constant
     int32_t freq_ppb;       // parts per billion; positive when the local clock runs slow
 } ntp_clock_t;
