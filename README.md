@@ -200,7 +200,8 @@ same pin and antenna, with no transient in the coil.
 - WWVB drops its carrier by 17 dB for the low part of each second; this firmware turns it off
   completely. NIST tells receivers to read the phase only from the full-power part, so this should
   be fine.
-- The carrier runs about 5 to 7 ppm low (the LEDC divider's −2 ppm plus the board's crystal, see
+- The carrier runs about 12 ppm low in normal running, at 59,999.27 Hz: the LEDC divider's −2 ppm
+  plus the board's crystal, which runs about 10 ppm slow while Wi-Fi is on (see
   [Expected readings](#expected-readings)). The ES100's own crystal is specified to ±30 ppm, so it
   must already handle that much apparent offset.
 - The ES100 overloads above 0.1 Vrms at its antenna input, so keep it a little way from the coil.
@@ -649,24 +650,39 @@ firmware uses 1-bit duty resolution from the 80 MHz APB clock, which gets closes
 
 | LEDC setting | Divider | Calculated | Measured (Huzzah32) |
 |---|---|---|---|
-| 1-bit, APB 80 MHz (current) | 666 + 171/256 | 59,999.88 Hz | 59,999.60 to 59,999.68 Hz |
+| 1-bit, APB 80 MHz (current) | 666 + 171/256 | 59,999.88 Hz | 59,999.60 to 59,999.68 Hz (test build), 59,999.27 Hz (normal build) |
 | 1-bit, `LEDC_AUTO_CLK` (picks the 1 MHz REF_TICK) | 8 + 85/256 | 60,009.38 Hz | 60,009.117 Hz |
 | 8-bit, APB 80 MHz (before #72) | 5 + 53/256 | 60,015.00 Hz | 60,014.747 Hz |
 
 - On top of the calculated value, add the board crystal's error, typically ±10–20 ppm (about
   ±0.6–1.2 Hz).
-- Measured on an HP 53131A with a 10 s gate. The current 1-bit row was measured against a Z3805A
-  GPSDO reference at several times on 2026-12-07. The other two rows are single readings on the
-  counter's internal oven timebase (option 010), which agreed with the GPSDO to better than
-  0.01 ppm, so those readings need no correction.
-- The difference from the calculated value is the Huzzah32's 40 MHz crystal: −3.4 to −4.7 ppm on
-  this board. It isn't constant. The carrier wandered by about 0.5 ppm (30 mHz) over ten minutes
-  at a time, so quote a ppm figure together with when it was taken.
+- Measured on an HP 53131A with a 10 s gate. The current 1-bit row's test build figures were
+  measured against a Z3805A GPSDO reference at several times on 2026-12-07. The normal build figure
+  was measured with an oscilloscope on 2026-12-08 (see below), because the counter can't read a
+  keyed carrier. The other two rows are single readings on the counter's internal oven timebase
+  (option 010), which agreed with the GPSDO to better than 0.01 ppm, so those readings need no
+  correction.
+- The difference from the calculated value is the Huzzah32's 40 MHz crystal, and it depends on
+  whether the Wi-Fi radio is on. On this board, measured on 2026-12-08:
+  - In the carrier test build, where the radio is never on, the crystal runs about 4.4 ppm slow. On
+    2026-12-07 it ranged from 3.4 to 4.7 ppm slow.
+  - In the normal build, where the radio is on all the time, it runs 10.2 ppm slow.
+  - Switching between the two builds, most of the 6 ppm change came within a minute or two. About
+    1 ppm more followed over the next 10 minutes.
+  - This fits the board warming up while the radio is on. It hasn't been proved: the radio could
+    also be pulling the oscillator electrically.
+- The figure also wanders by about 0.5 ppm (30 mHz) over ten minutes. Quote a ppm figure together
+  with when it was taken, which build was running, and how long after boot.
 - The same crystal times the firmware's clock, and the NTP client's frequency correction (`freq` in
-  the `HEALTH` line) measures it too. Both measurements say the crystal runs slow, but by different
-  amounts: about 10 ppm from the NTP client in the normal build, against 3.4 to 4.7 ppm from the
-  carrier in the carrier test build. The two were taken in different conditions (Wi-Fi on all the
-  time in the normal build, never on in the test build), and the difference hasn't been looked into.
+  the `HEALTH` line, positive when the clock runs slow) measures it too. In the normal build it
+  settles around +10 ppm, which agrees with the carrier. It starts from zero at each boot and had
+  reached +7.8 ppm 20 minutes after a reflash. The correction keeps the clock on time whatever the
+  radio does to the crystal. The carrier keeps the crystal's error, which is fine for an ES100 (see
+  [Phase modulation](#phase-modulation-experimental)).
+- To measure the keyed carrier in the normal build, compare it on an oscilloscope with a 60 kHz
+  reference, for example a signal generator locked to the GPSDO. Look only at the last 0.2 s of
+  each second, where the carrier is always on, and measure how fast the phase difference changes.
+  At 60 kHz, 1 ppm is 0.06 Hz, which is 21.6° a second.
 - Over 10 consecutive 1 s gates the carrier scattered by 0.55 mHz (1σ, 9 × 10⁻⁹), so a 1 s gate is
   enough for a single reading.
 - Don't remove `.clk_cfg = LEDC_USE_APB_CLK` from `Setup60KHzOutput()`. With `LEDC_AUTO_CLK`, the
