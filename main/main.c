@@ -19,18 +19,18 @@
      from Espressif's phone app (SetupWiFi(), wifi_event_handler()).
   2. Once Wi-Fi is up, SetupSNTP() starts the NTP client (ntp_client.c). It sets the ESP32's
      system time to UTC and keeps it there.
-  3. The first time it does, SNTP_callback() starts the second tick (TimerSecond_ISR()). The tick
+  3. The first time it does, SNTP_callback() starts the second tick (SecondTick_Callback()). The tick
      fires on every whole second of system time and calls TransmitSecond(), which drops the
-     carrier and starts the carrier-restore timer (TimerSignalReenable_ISR()) for 0.2, 0.5 or 0.8 s.
+     carrier and starts the carrier-restore timer (CarrierRestore_Callback()) for 0.2, 0.5 or 0.8 s.
   4. The 60 symbols for each minute come from BuildWWVBFrame() (bit layout in wwvb_codec.c).
      Two buffers are used: the tick reads the "active" frame while FrameBuilderTask() fills the
      "staging" frame for the next minute, and they're swapped at second 0.
   5. The 60 kHz carrier itself is hardware PWM from the LEDC peripheral (Setup60KHzOutput()). The
      code only switches its duty between 50% (full carrier) and 0% (output held low).
 
-  A note on names: functions ending in _ISR here are esp_timer callbacks. ESP-IDF runs them in its
-  high-priority esp_timer task, not in a hardware interrupt, so they may call ESP-IDF functions
-  such as logging and LEDC. They should still be short, because every timer shares that task.
+  Functions ending in _Callback are esp_timer callbacks. ESP-IDF runs them in its high-priority
+  esp_timer task, not in a hardware interrupt, so they may call ESP-IDF functions such as logging
+  and LEDC. They should still be short, because every timer shares that task.
 
   Change log (later changes are in the git history and README.md):
 
@@ -106,15 +106,15 @@
 
 // Function prototypes for this file. The frame encoding is in wwvb_codec.c and the NTP client in
 // ntp_client.c and ntp_math.c.
-void TimerSignalReenable_ISR(void *param);
+void CarrierRestore_Callback(void *param);
 void ZeroCarrier();
-void TimerSecond_ISR(void *param);
+void SecondTick_Callback(void *param);
 void TransmitSecond(time_t second);
 bool TransmitAllowed(time_t second);
 bool TxWindowContains(int minuteOfDay, int startHHMM, int endHHMM);
-void TimerSyncWait_ISR(void *param);
+void SyncWaitBlink_Callback(void *param);
 #if CONFIG_WWVB_STATUS_HEARTBEAT_ENABLE
-void TimerHeartbeat_ISR(void *param);
+void HeartbeatBlink_Callback(void *param);
 #endif
 void FrameBuilderTask(void *param);
 void SetupWiFi();
@@ -134,7 +134,7 @@ static void WiFiRetry_Callback(void *param);
 static void ScheduleWiFiRetry(void);
 void Setup60KHzOutput();
 void SNTP_callback(const struct timeval *tv, int64_t rtt_us);
-void HealthCheck_ISR();
+void LogHealth();
 
 // Settings from menuconfig (main/Kconfig), copied into typed constants
 static const char *ntpServer = CONFIG_WWVB_NTP_SERVER;
@@ -204,7 +204,7 @@ typedef enum
     WIFI_STATE_CONNECTED
 } wifi_state_t;
 
-// Counters and timings reported once a minute in the HEALTH log line (HealthCheck_ISR()). The
+// Counters and timings reported once a minute in the HEALTH log line (LogHealth()). The
 // timestamps and periods are on the esp_timer clock (time since boot), which never jumps when SNTP
 // corrects system time.
 typedef struct
@@ -751,33 +751,33 @@ void SetupTimers()
 {
     // Second tick (one-shot, re-armed by each tick for the next whole second)
     const esp_timer_create_args_t timer_second_config = {
-        .callback = &TimerSecond_ISR,
+        .callback = &SecondTick_Callback,
         .name = "Second Tick"};
     ESP_ERROR_CHECK(esp_timer_create(&timer_second_config, &TimerSecond));
 
     // Carrier restore (one-shot, 200/500/800 ms into each second)
     const esp_timer_create_args_t timer_restore_config = {
-        .callback = &TimerSignalReenable_ISR,
+        .callback = &CarrierRestore_Callback,
         .name = "Carrier Restore"};
     ESP_ERROR_CHECK(esp_timer_create(&timer_restore_config, &TimerCarrierRestore));
 
     // Status LED blink while waiting for the first SNTP sync (CONFIG_WWVB_STATUS_LED_BLINK_HZ)
     const esp_timer_create_args_t timer_wait_sync_config = {
-        .callback = &TimerSyncWait_ISR,
+        .callback = &SyncWaitBlink_Callback,
         .name = "Wait Sync Timer"};
     ESP_ERROR_CHECK(esp_timer_create(&timer_wait_sync_config, &TimerSyncWait));
 
 #if CONFIG_WWVB_STATUS_HEARTBEAT_ENABLE
     // Setup periodic heartbeat LED timer
     const esp_timer_create_args_t timer_heartbeat_config = {
-        .callback = &TimerHeartbeat_ISR,
+        .callback = &HeartbeatBlink_Callback,
         .name = "Heartbeat Timer"};
     ESP_ERROR_CHECK(esp_timer_create(&timer_heartbeat_config, &TimerHeartbeat));
 #endif
 }
 
 // Toggle the status LED (periodic, while waiting for the first SNTP sync).
-void TimerSyncWait_ISR(void *param)
+void SyncWaitBlink_Callback(void *param)
 {
     (void)param;
     static bool waiting_led_on;
@@ -787,7 +787,7 @@ void TimerSyncWait_ISR(void *param)
 
 #if CONFIG_WWVB_STATUS_HEARTBEAT_ENABLE
 // Toggle the status LED (periodic, once transmission has started).
-void TimerHeartbeat_ISR(void *param)
+void HeartbeatBlink_Callback(void *param)
 {
     (void)param;
     static bool heartbeat_on;
@@ -800,9 +800,7 @@ void TimerHeartbeat_ISR(void *param)
 // second's phase. The phase changes only here, while the carrier is off, so the flip is clean; the
 // receiver reads the phase from the full-power part (NIST puts the flip 100 ms into the second,
 // which is always inside our 200-800 ms off period).
-// IRAM_ATTR places the function in internal RAM rather than flash, so it runs without waiting on
-// the flash cache.
-void IRAM_ATTR TimerSignalReenable_ISR(void *param)
+void CarrierRestore_Callback(void *param)
 {
     (void)param;
     ESP_ERROR_CHECK(ledc_set_duty_with_hpoint(ledc_channel.speed_mode, ledc_channel.channel, WWVB_DUTY_FULL, restoreHpoint));
@@ -825,7 +823,7 @@ static int64_t UsecUntilSecond(const struct timeval *now, time_t second)
 // Second tick. Fires at each whole second of system time (UTC once SNTP has synchronized).
 // It re-arms itself, sends this second's symbol (TransmitSecond()), then updates the timing
 // figures for the HEALTH line.
-void TimerSecond_ISR(void *param)
+void SecondTick_Callback(void *param)
 {
     (void)param;
     static int64_t last_minute_boundary_us = 0;
@@ -984,7 +982,7 @@ void TransmitSecond(time_t second)
             LogCurrentTime();
         }
 #endif
-        HealthCheck_ISR();
+        LogHealth();
     }
 }
 
@@ -1062,7 +1060,7 @@ void FrameBuilderTask(void *param)
 //             rtt: round trip of the NTP reply it used; freq: the crystal correction in parts per
 //             billion (positive when the board clock runs slow)
 // All times are in microseconds unless the field ends in ms or sec.
-void HealthCheck_ISR()
+void LogHealth()
 {
     int64_t now_ms = esp_timer_get_time() / 1000;
     int64_t gen_age_ms = (runtime_metrics.last_frame_generated_ms > 0) ? (now_ms - runtime_metrics.last_frame_generated_ms) : -1;

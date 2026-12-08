@@ -25,7 +25,7 @@ The firmware provisions Wi-Fi over BLE, synchronizes UTC from SNTP, encodes the 
 - `sdkconfig.defaults` sets the board's flash size, partition table and Bluetooth options.
   `sdkconfig.pm.defaults` and `sdkconfig.carrier_test.defaults` are layered on it for the
   phase-modulation and carrier test builds. `partitions.csv` is the partition table.
-- `test/` is a separate ESP-IDF Unity test project for codec logic, frame generation, ISR timing, DST
+- `test/` is a separate ESP-IDF Unity test project for codec logic, frame generation, second-tick timing, DST
   logic, the NTP client's maths, and selected Wi-Fi/provisioning behavior.
 - `images/` contains scope and spectrum screenshots referenced below.
 
@@ -52,14 +52,14 @@ as a small antenna.
 3. At the first sync, start transmitting at the next whole second. The LED changes to a slow
    heartbeat.
 
-**Every second** (the second tick, `TimerSecond_ISR()`):
+**Every second** (the second tick, `SecondTick_Callback()`):
 
 1. A one-shot timer fires at the start of each second of system time. It re-arms itself for the
    next second straight away.
 2. It works out which second of the minute this is (0-59) and looks up that second's symbol in the
    current minute's frame.
 3. It drops the carrier and starts a second timer, which raises the carrier again after 0.2, 0.5 or
-   0.8 s (`TimerSignalReenable_ISR()`).
+   0.8 s (`CarrierRestore_Callback()`).
 
 **Every minute:** at second 30, a background task (`FrameBuilderTask()`) builds the next minute's
 frame in a spare buffer; at second 0 the tick swaps it in. At second 59 the firmware logs a
@@ -397,7 +397,7 @@ Coverage areas in the current tests:
 - Leap-year, leap-second, and DST control bits
 - DST boundary calculations across multiple years
 - `BuildWWVBFrame()` rollover behavior
-- `TimerSecond_ISR()` symbol timing, re-arming to the next whole second, slot taken from system time,
+- `SecondTick_Callback()` symbol timing, re-arming to the next whole second, slot taken from system time,
   frame swap or rebuild at the minute boundary (including a tick a few ms early), and duplicate ticks
 - `SNTP_callback()` first sync, a resync before the first tick, and a mid-minute resync that leaves
   the slot sequence unchanged

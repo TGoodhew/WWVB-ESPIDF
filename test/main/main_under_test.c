@@ -406,10 +406,10 @@ static void tick_in_current_minute(int s, uint8_t symbol)
 	activeFrameMinute = MINUTE0;
 	activeWWVBBuffer[s] = symbol;
 	set_system_time(MINUTE0 + s, 150);
-	TimerSecond_ISR(NULL);
+	SecondTick_Callback(NULL);
 }
 
-TEST_CASE("TimerSecond_ISR reduces carrier for 200 ms on symbol 0", "[main][isr]")
+TEST_CASE("SecondTick_Callback reduces carrier for 200 ms on symbol 0", "[main][tick]")
 {
 	tick_in_current_minute(5, 0);
 
@@ -418,7 +418,7 @@ TEST_CASE("TimerSecond_ISR reduces carrier for 200 ms on symbol 0", "[main][isr]
 	TEST_ASSERT_EQUAL_UINT32(200000UL, (uint32_t)started_once_us(TimerCarrierRestore));
 }
 
-TEST_CASE("TimerSecond_ISR reduces carrier for 500 ms on symbol 1", "[main][isr]")
+TEST_CASE("SecondTick_Callback reduces carrier for 500 ms on symbol 1", "[main][tick]")
 {
 	tick_in_current_minute(8, 1);
 
@@ -427,7 +427,7 @@ TEST_CASE("TimerSecond_ISR reduces carrier for 500 ms on symbol 1", "[main][isr]
 	TEST_ASSERT_EQUAL_UINT32(500000UL, (uint32_t)started_once_us(TimerCarrierRestore));
 }
 
-TEST_CASE("TimerSecond_ISR reduces carrier for 800 ms on a marker", "[main][isr]")
+TEST_CASE("SecondTick_Callback reduces carrier for 800 ms on a marker", "[main][tick]")
 {
 	tick_in_current_minute(9, 2);
 
@@ -436,20 +436,20 @@ TEST_CASE("TimerSecond_ISR reduces carrier for 800 ms on a marker", "[main][isr]
 	TEST_ASSERT_EQUAL_UINT32(800000UL, (uint32_t)started_once_us(TimerCarrierRestore));
 }
 
-TEST_CASE("TimerSecond_ISR stops a still-running restore timer before restarting it", "[main][isr]")
+TEST_CASE("SecondTick_Callback stops a still-running restore timer before restarting it", "[main][tick]")
 {
 	reset_test_fakes();
 	activeFrameMinute = MINUTE0;
 	g_fakes.active_timer_handle = TimerCarrierRestore;
 	set_system_time(MINUTE0 + 5, 150);
 
-	TimerSecond_ISR(NULL);
+	SecondTick_Callback(NULL);
 
 	TEST_ASSERT_EQUAL_INT(1, g_fakes.stop_calls);
 	TEST_ASSERT_EQUAL_UINT32(200000UL, (uint32_t)started_once_us(TimerCarrierRestore));
 }
 
-TEST_CASE("TimerSecond_ISR re-arms for the next whole second of system time", "[main][isr]")
+TEST_CASE("SecondTick_Callback re-arms for the next whole second of system time", "[main][tick]")
 {
 	// Fired 150 us late: next tick in 999,850 us
 	tick_in_current_minute(5, 0);
@@ -460,19 +460,19 @@ TEST_CASE("TimerSecond_ISR re-arms for the next whole second of system time", "[
 	reset_test_fakes();
 	activeFrameMinute = MINUTE0;
 	set_system_time(MINUTE0 + 5, 997000);
-	TimerSecond_ISR(NULL);
+	SecondTick_Callback(NULL);
 	TEST_ASSERT_EQUAL_UINT8(6, slot);
 	TEST_ASSERT_EQUAL_UINT32(1003000UL, (uint32_t)started_once_us(TimerSecond));
 	TEST_ASSERT_EQUAL_INT32(-3000, (int32_t)runtime_metrics.last_tick_offset_us);
 }
 
-TEST_CASE("TimerSecond_ISR tick a few ms early at the minute boundary encodes the new minute", "[main][isr][frame]")
+TEST_CASE("SecondTick_Callback tick a few ms early at the minute boundary encodes the new minute", "[main][tick][frame]")
 {
 	reset_test_fakes();
 	activeFrameMinute = MINUTE0 - 60;          // still holding the previous minute's frame
 	set_system_time(MINUTE0 + 59, 997000);     // 3 ms before 00:01:00
 
-	TimerSecond_ISR(NULL);
+	SecondTick_Callback(NULL);
 
 	TEST_ASSERT_EQUAL_UINT8(0, slot);
 	TEST_ASSERT_TRUE(activeFrameMinute == MINUTE0 + 60);
@@ -482,7 +482,7 @@ TEST_CASE("TimerSecond_ISR tick a few ms early at the minute boundary encodes th
 	TEST_ASSERT_EQUAL_UINT32(1, runtime_metrics.frames_rebuilt);
 }
 
-TEST_CASE("TimerSecond_ISR swaps in the staged frame at the minute boundary", "[main][isr]")
+TEST_CASE("SecondTick_Callback swaps in the staged frame at the minute boundary", "[main][tick]")
 {
 	reset_test_fakes();
 	uint8_t *old_active = activeWWVBBuffer;
@@ -492,7 +492,7 @@ TEST_CASE("TimerSecond_ISR swaps in the staged frame at the minute boundary", "[
 	stagingFrameReady = true;
 	set_system_time(MINUTE0, 100);
 
-	TimerSecond_ISR(NULL);
+	SecondTick_Callback(NULL);
 
 	TEST_ASSERT_EQUAL_PTR(old_staging, activeWWVBBuffer);
 	TEST_ASSERT_EQUAL_PTR(old_active, stagingWWVBBuffer);
@@ -502,7 +502,7 @@ TEST_CASE("TimerSecond_ISR swaps in the staged frame at the minute boundary", "[
 	TEST_ASSERT_EQUAL_UINT32(0, runtime_metrics.frames_rebuilt);
 }
 
-TEST_CASE("TimerSecond_ISR rebuilds rather than swap in a staged frame for another minute", "[main][isr]")
+TEST_CASE("SecondTick_Callback rebuilds rather than swap in a staged frame for another minute", "[main][tick]")
 {
 	reset_test_fakes();
 	uint8_t *old_active = activeWWVBBuffer;
@@ -511,7 +511,7 @@ TEST_CASE("TimerSecond_ISR rebuilds rather than swap in a staged frame for anoth
 	stagingFrameReady = true;
 	set_system_time(MINUTE0, 100);
 
-	TimerSecond_ISR(NULL);
+	SecondTick_Callback(NULL);
 
 	TEST_ASSERT_EQUAL_PTR(old_active, activeWWVBBuffer);
 	TEST_ASSERT_TRUE(activeFrameMinute == MINUTE0);
@@ -521,7 +521,7 @@ TEST_CASE("TimerSecond_ISR rebuilds rather than swap in a staged frame for anoth
 	TEST_ASSERT_EQUAL_UINT32(1, runtime_metrics.frames_rebuilt);
 }
 
-TEST_CASE("TimerSecond_ISR leaves the frame alone mid-minute", "[main][isr]")
+TEST_CASE("SecondTick_Callback leaves the frame alone mid-minute", "[main][tick]")
 {
 	reset_test_fakes();
 	uint8_t *old_active = activeWWVBBuffer;
@@ -531,7 +531,7 @@ TEST_CASE("TimerSecond_ISR leaves the frame alone mid-minute", "[main][isr]")
 	stagingFrameReady = true;
 	set_system_time(MINUTE0 + 1, 100);
 
-	TimerSecond_ISR(NULL);
+	SecondTick_Callback(NULL);
 
 	TEST_ASSERT_EQUAL_PTR(old_active, activeWWVBBuffer);
 	TEST_ASSERT_EQUAL_PTR(old_staging, stagingWWVBBuffer);
@@ -540,47 +540,47 @@ TEST_CASE("TimerSecond_ISR leaves the frame alone mid-minute", "[main][isr]")
 	TEST_ASSERT_EQUAL_UINT32(0, runtime_metrics.frames_rebuilt);
 }
 
-TEST_CASE("TimerSecond_ISR asks for the next minute's frame once, from slot 30", "[main][isr]")
+TEST_CASE("SecondTick_Callback asks for the next minute's frame once, from slot 30", "[main][tick]")
 {
 	reset_test_fakes();
 	frameBuilderTaskHandle = (TaskHandle_t)0x20;
 	activeFrameMinute = MINUTE0;
 
 	set_system_time(MINUTE0 + 29, 100);
-	TimerSecond_ISR(NULL);
+	SecondTick_Callback(NULL);
 	TEST_ASSERT_EQUAL_INT(0, g_fakes.notify_calls);
 
 	set_system_time(MINUTE0 + 30, 100);
-	TimerSecond_ISR(NULL);
+	SecondTick_Callback(NULL);
 	TEST_ASSERT_EQUAL_INT(1, g_fakes.notify_calls);
 	TEST_ASSERT_TRUE(builderTargetMinute == MINUTE0 + 60);
 
 	set_system_time(MINUTE0 + 31, 100);
-	TimerSecond_ISR(NULL);
+	SecondTick_Callback(NULL);
 	TEST_ASSERT_EQUAL_INT(1, g_fakes.notify_calls);
 }
 
-TEST_CASE("TimerSecond_ISR asks for the next frame at once when starting after slot 30", "[main][isr]")
+TEST_CASE("SecondTick_Callback asks for the next frame at once when starting after slot 30", "[main][tick]")
 {
 	reset_test_fakes();
 	frameBuilderTaskHandle = (TaskHandle_t)0x20;
 	set_system_time(MINUTE0 + 45, 100); // first tick after start-up, no frame yet
 
-	TimerSecond_ISR(NULL);
+	SecondTick_Callback(NULL);
 
 	TEST_ASSERT_TRUE(activeFrameMinute == MINUTE0);
 	TEST_ASSERT_EQUAL_INT(1, g_fakes.notify_calls);
 	TEST_ASSERT_TRUE(builderTargetMinute == MINUTE0 + 60);
 }
 
-TEST_CASE("TimerSecond_ISR ignores a duplicate tick for a second already sent", "[main][isr]")
+TEST_CASE("SecondTick_Callback ignores a duplicate tick for a second already sent", "[main][tick]")
 {
 	reset_test_fakes();
 	activeFrameMinute = MINUTE0;
 	lastTransmittedSecond = MINUTE0 + 10;
 	set_system_time(MINUTE0 + 10, 400000); // system time stepped back 0.6 s
 
-	TimerSecond_ISR(NULL);
+	SecondTick_Callback(NULL);
 
 	TEST_ASSERT_EQUAL_INT(0, g_fakes.ledc_set_duty_calls);
 	TEST_ASSERT_EQUAL_UINT32(0, (uint32_t)started_once_us(TimerCarrierRestore));
@@ -588,14 +588,14 @@ TEST_CASE("TimerSecond_ISR ignores a duplicate tick for a second already sent", 
 	TEST_ASSERT_EQUAL_UINT32(1, runtime_metrics.duplicate_ticks);
 }
 
-TEST_CASE("TimerSecond_ISR runs the health check after slot 59", "[main][isr]")
+TEST_CASE("SecondTick_Callback runs the health check after slot 59", "[main][tick]")
 {
 	reset_test_fakes();
 	activeFrameMinute = MINUTE0;
 	g_fakes.fake_now_us = 5000000;
 	set_system_time(MINUTE0 + 59, 100);
 
-	TimerSecond_ISR(NULL);
+	SecondTick_Callback(NULL);
 
 	TEST_ASSERT_EQUAL_UINT8(59, slot);
 	TEST_ASSERT_EQUAL_UINT32(5, (uint32_t)runtime_metrics.uptime_sec);
@@ -643,7 +643,7 @@ TEST_CASE("SNTP_callback resync mid-minute does not change the slot sequence", "
 	// Tick for second 25, 150 us late
 	g_fakes.fake_now_us = 100000000;
 	set_system_time(MINUTE0 + 25, 150);
-	TimerSecond_ISR(NULL);
+	SecondTick_Callback(NULL);
 	TEST_ASSERT_EQUAL_UINT8(25, slot);
 
 	// 0.4 s later, SNTP finds the clock 9.85 ms slow and steps it forward
@@ -661,7 +661,7 @@ TEST_CASE("SNTP_callback resync mid-minute does not change the slot sequence", "
 
 	// The already-armed tick now fires 9.85 ms late by the corrected clock: still second 26
 	set_system_time(MINUTE0 + 26, 9850);
-	TimerSecond_ISR(NULL);
+	SecondTick_Callback(NULL);
 	TEST_ASSERT_EQUAL_UINT8(26, slot);
 	TEST_ASSERT_TRUE(activeFrameMinute == MINUTE0);
 	TEST_ASSERT_EQUAL_UINT32(0, runtime_metrics.frames_rebuilt);
@@ -745,7 +745,7 @@ TEST_CASE("TransmitAllowed stops when the last SNTP sync is too old", "[main][wi
 	TEST_ASSERT_FALSE(TransmitAllowed(inWindow));
 }
 
-TEST_CASE("TimerSecond_ISR holds the carrier off outside the window but keeps the frames in step", "[main][isr][window]")
+TEST_CASE("SecondTick_Callback holds the carrier off outside the window but keeps the frames in step", "[main][tick][window]")
 {
 	reset_test_fakes();
 	set_window_state(MINUTES_US(60));
@@ -755,7 +755,7 @@ TEST_CASE("TimerSecond_ISR holds the carrier off outside the window but keeps th
 	g_fakes.active_timer_handle = TimerCarrierRestore; // last symbol's restore still pending
 	set_system_time(MINUTE0, 150); // 16:00 PST, slot 0
 
-	TimerSecond_ISR(NULL);
+	SecondTick_Callback(NULL);
 
 	TEST_ASSERT_FALSE(txAllowed);
 	TEST_ASSERT_EQUAL_UINT32(WWVB_DUTY_REDUCED, g_fakes.ledc_last_duty);
@@ -769,24 +769,24 @@ TEST_CASE("TimerSecond_ISR holds the carrier off outside the window but keeps th
 
 	// Slot 30 still asks for the next minute's frame
 	set_system_time(MINUTE0 + 30, 150);
-	TimerSecond_ISR(NULL);
+	SecondTick_Callback(NULL);
 	TEST_ASSERT_TRUE(builderTargetMinute == MINUTE0 + 60);
 	TEST_ASSERT_EQUAL_UINT32(0, (uint32_t)started_once_us(TimerCarrierRestore));
 }
 
-TEST_CASE("TimerSecond_ISR resumes transmitting when the window opens", "[main][isr][window]")
+TEST_CASE("SecondTick_Callback resumes transmitting when the window opens", "[main][tick][window]")
 {
 	reset_test_fakes();
 	set_window_state(MINUTES_US(60));
 	time_t opens = MINUTE0 + 7 * 3600 + 55 * 60; // 23:55 PST
 
 	set_system_time(opens - 1, 150);
-	TimerSecond_ISR(NULL);
+	SecondTick_Callback(NULL);
 	TEST_ASSERT_FALSE(txAllowed);
 	TEST_ASSERT_EQUAL_UINT32(0, (uint32_t)started_once_us(TimerCarrierRestore));
 
 	set_system_time(opens, 150);
-	TimerSecond_ISR(NULL);
+	SecondTick_Callback(NULL);
 	TEST_ASSERT_TRUE(txAllowed);
 	TEST_ASSERT_EQUAL_UINT8(0, slot);
 	TEST_ASSERT_EQUAL_UINT32(800000UL, (uint32_t)started_once_us(TimerCarrierRestore)); // marker
@@ -941,15 +941,15 @@ TEST_CASE("BuildWWVBFrame phase DST state follows bits 57 and 58", "[main][frame
 }
 #endif
 
-TEST_CASE("Carrier restore applies the second's phase bit", "[main][isr][pm]")
+TEST_CASE("Carrier restore applies the second's phase bit", "[main][tick][pm]")
 {
 	reset_test_fakes();
 	activeFrameMinute = MINUTE0;
 	activeWWVBBuffer[7] = 1;
 	activeWWVBBuffer[WWVB_PHASE_OFFSET + 7] = 1;
 	set_system_time(MINUTE0 + 7, 150);
-	TimerSecond_ISR(NULL);
-	TimerSignalReenable_ISR(NULL);
+	SecondTick_Callback(NULL);
+	CarrierRestore_Callback(NULL);
 
 	TEST_ASSERT_EQUAL_UINT32(WWVB_DUTY_FULL, g_fakes.ledc_last_duty);
 	TEST_ASSERT_EQUAL_UINT32(WWVB_HPOINT_INVERTED, g_fakes.ledc_last_hpoint);
@@ -957,10 +957,10 @@ TEST_CASE("Carrier restore applies the second's phase bit", "[main][isr][pm]")
 	activeWWVBBuffer[8] = 0;
 	activeWWVBBuffer[WWVB_PHASE_OFFSET + 8] = 0;
 	set_system_time(MINUTE0 + 8, 150);
-	TimerSecond_ISR(NULL);
+	SecondTick_Callback(NULL);
 	TEST_ASSERT_EQUAL_UINT32(WWVB_DUTY_REDUCED, g_fakes.ledc_last_duty); // carrier off, phase unchanged
 	TEST_ASSERT_EQUAL_UINT32(1, g_fakes.ledc_hpoint_calls);
-	TimerSignalReenable_ISR(NULL);
+	CarrierRestore_Callback(NULL);
 
 	TEST_ASSERT_EQUAL_UINT32(WWVB_DUTY_FULL, g_fakes.ledc_last_duty);
 	TEST_ASSERT_EQUAL_UINT32(WWVB_HPOINT_NORMAL, g_fakes.ledc_last_hpoint);
