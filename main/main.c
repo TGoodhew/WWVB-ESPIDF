@@ -98,6 +98,7 @@ bool isDstAtStartOfUtcDay(int year, int dayOfYear);
 void LogCurrentTime();
 static void wifi_event_handler(void* arg, esp_event_base_t event_base, int32_t event_id, void* event_data);
 static void get_device_service_name(char *service_name, size_t max);
+static void KeepWiFiAwake(void);
 void Setup60KHzOutput();
 void SNTP_callback (struct timeval *tv);
 void HealthCheck_ISR();
@@ -186,6 +187,16 @@ esp_timer_handle_t TimerCarrierRestore = NULL;
 // Second tick: a one-shot re-armed every second for the next whole second of system time
 esp_timer_handle_t TimerSecond = NULL;
 esp_timer_handle_t TimerSyncWait = NULL;
+
+// After the first SNTP sync, resync this many times at the short interval before settling on
+// CONFIG_LWIP_SNTP_UPDATE_DELAY. Measured against GPS, the first compensated sync after boot was
+// always bad: its request took 100-200 ms longer to reach the server than the reply took to come
+// back, whether it was sent 3 s or 30 s after the first sync, and it set the clock 40-60 ms ahead.
+// The cause isn't known. Every later sync was within about 10 ms, so a short burst leaves a good
+// sample in place for the hour.
+#define WWVB_BOOT_RESYNCS 4
+#define WWVB_BOOT_RESYNC_INTERVAL_MS 15000
+static int bootResyncsLeft = 0;
 #if CONFIG_WWVB_STATUS_HEARTBEAT_ENABLE
 esp_timer_handle_t TimerHeartbeat = NULL;
 #endif
@@ -324,6 +335,11 @@ void SNTP_callback (struct timeval *tv)
         int64_t predicted_us = lastTickSystemUs + (esp_timer_get_time() - lastTickTimerUs);
         runtime_metrics.last_sntp_step_us = synced_us - predicted_us;
         ESP_LOGI("SNTP", "SNTP resync moved system time by %+lld us", runtime_metrics.last_sntp_step_us);
+        if (bootResyncsLeft > 0 && --bootResyncsLeft == 0)
+        {
+            // Boot burst done: lwIP reads the interval after this callback, for the next request.
+            esp_sntp_set_sync_interval(CONFIG_LWIP_SNTP_UPDATE_DELAY);
+        }
         return;
     }
 
@@ -332,7 +348,10 @@ void SNTP_callback (struct timeval *tv)
 
     // lwIP skips round-trip compensation when the clock is decades out, as it is at the first sync
     // (system time starts in 1970), so this first time is late by the one-way network delay. Ask
-    // for a second sync now, which is compensated, instead of waiting for the hourly one.
+    // for compensated syncs now instead of waiting for the hourly one: a short burst, since the
+    // first of them can't be trusted (see WWVB_BOOT_RESYNCS).
+    bootResyncsLeft = WWVB_BOOT_RESYNCS;
+    esp_sntp_set_sync_interval(WWVB_BOOT_RESYNC_INTERVAL_MS);
     esp_sntp_restart();
 
     if (esp_timer_is_active(TimerSyncWait))
@@ -482,6 +501,12 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base, int32_t e
             runtime_metrics.wifi_reconnects++;
         }
         s_retry_num = 0;
+        // While provisioning, Bluetooth still shares the radio and Wi-Fi must stay in power save.
+        // NETWORK_PROV_END turns it off once Bluetooth has been released.
+        if (!provisioning_in_progress)
+        {
+            KeepWiFiAwake();
+        }
         xEventGroupSetBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
         wifi_state = WIFI_STATE_CONNECTED;
     } 
@@ -513,6 +538,7 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base, int32_t e
                 /* De-initialize manager once provisioning is finished */
                 provisioning_in_progress = false;
                 ESP_ERROR_CHECK_WITHOUT_ABORT(network_prov_mgr_deinit());
+                KeepWiFiAwake();
                 /* Now attempt to connect with the provisioned credentials */
                 ESP_LOGI("WiFi", "Provisioning complete, connecting to AP");
                 ESP_ERROR_CHECK(esp_wifi_connect());
@@ -521,6 +547,27 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base, int32_t e
                 break;
         }
     }
+}
+
+// Turn Wi-Fi power save off so SNTP replies arrive without delay. In the default modem-sleep mode
+// the access point holds frames for the station until it next wakes for a beacon, so an SNTP reply
+// can be held for tens of ms. Round-trip compensation can't remove a delay that is in only one
+// direction, so each sync set the clock up to about 70 ms out. Measured against GPS, power save off
+// brought this to within about 15 ms. Wi-Fi can't leave power save while Bluetooth shares the
+// radio, so this runs only once provisioning has released Bluetooth.
+static void KeepWiFiAwake(void)
+{
+#if CONFIG_WWVB_WIFI_POWER_SAVE_OFF
+    esp_err_t err = esp_wifi_set_ps(WIFI_PS_NONE);
+    if (err == ESP_OK)
+    {
+        ESP_LOGI("WiFi", "Wi-Fi power save off for accurate SNTP timing");
+    }
+    else
+    {
+        ESP_LOGW("WiFi", "Could not turn Wi-Fi power save off: %s", esp_err_to_name(err));
+    }
+#endif
 }
 
 void LogCurrentTime()

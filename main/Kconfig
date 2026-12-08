@@ -17,6 +17,19 @@ menu "WWVB Emulator Configuration"
         help
             Hostname used by SNTP to synchronize UTC system time.
 
+    config WWVB_WIFI_POWER_SAVE_OFF
+        bool "Keep Wi-Fi awake for accurate SNTP timing"
+        default y
+        help
+            Turn Wi-Fi power save off once the device is connected and Bluetooth
+            provisioning has finished. In the default modem-sleep mode the access
+            point can hold an SNTP reply until the station next wakes, which sets
+            the clock, and so the WWVB second, up to about 70 ms out at each sync.
+            With power save off it stays within about 15 ms. The cost is higher
+            current draw while connected (the radio no longer sleeps between
+            beacons). Turn this off only for battery-powered builds where power
+            matters more than timing.
+
     config WWVB_OUTPUT_GPIO
         int "WWVB carrier output GPIO"
         range 0 48
