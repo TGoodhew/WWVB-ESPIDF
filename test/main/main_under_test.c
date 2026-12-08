@@ -29,6 +29,7 @@ int test_gettimeofday(struct timeval *tv, void *tz);
 #define gpio_set_level test_gpio_set_level
 #define ledc_set_duty test_ledc_set_duty
 #define ledc_update_duty test_ledc_update_duty
+#define ledc_set_duty_with_hpoint test_ledc_set_duty_with_hpoint
 #undef xTaskNotifyGive
 #define xTaskNotifyGive(xTaskToNotify) test_xTaskNotifyGive(xTaskToNotify)
 #define esp_wifi_connect test_esp_wifi_connect
@@ -51,6 +52,7 @@ int test_gettimeofday(struct timeval *tv, void *tz);
 #undef gpio_set_level
 #undef ledc_set_duty
 #undef ledc_update_duty
+#undef ledc_set_duty_with_hpoint
 #undef xTaskNotifyGive
 #undef esp_wifi_connect
 #undef xEventGroupSetBits
@@ -91,6 +93,8 @@ typedef struct
 	uint32_t ledc_last_duty;
 	int ledc_set_duty_calls;
 	int ledc_update_calls;
+	uint32_t ledc_last_hpoint;
+	int ledc_hpoint_calls;
 
 	TaskHandle_t last_notified_task;
 	int notify_calls;
@@ -123,6 +127,7 @@ static void reset_test_fakes(void)
 	stagingFrameReady = false;
 	transmissionStarted = false;
 	txAllowed = true;
+	restoreHpoint = WWVB_HPOINT_NORMAL;
 	lastTickSystemUs = 0;
 	lastTickTimerUs = 0;
 	frameBuilderTaskHandle = NULL;
@@ -211,6 +216,16 @@ esp_err_t test_ledc_set_duty(ledc_mode_t speed_mode, ledc_channel_t channel, uin
 	(void)channel;
 	g_fakes.ledc_set_duty_calls++;
 	g_fakes.ledc_last_duty = duty;
+	return ESP_OK;
+}
+
+esp_err_t test_ledc_set_duty_with_hpoint(ledc_mode_t speed_mode, ledc_channel_t channel, uint32_t duty, uint32_t hpoint)
+{
+	(void)speed_mode;
+	(void)channel;
+	g_fakes.ledc_hpoint_calls++;
+	g_fakes.ledc_last_duty = duty;
+	g_fakes.ledc_last_hpoint = hpoint;
 	return ESP_OK;
 }
 
@@ -320,7 +335,7 @@ static int decode_year_2digit(const uint8_t *signal)
 TEST_CASE("BuildWWVBFrame encodes the given minute across year rollover", "[main][frame]")
 {
 	reset_test_fakes();
-	uint8_t signal[60] = {0};
+	uint8_t signal[WWVB_FRAME_BYTES] = {0};
 
 	BuildWWVBFrame(MINUTE0, signal); // 2026-01-01 00:00 UTC
 
@@ -335,7 +350,7 @@ TEST_CASE("BuildWWVBFrame encodes the given minute across year rollover", "[main
 TEST_CASE("BuildWWVBFrame encodes leap-day rollover correctly", "[main][frame]")
 {
 	reset_test_fakes();
-	uint8_t signal[60] = {0};
+	uint8_t signal[WWVB_FRAME_BYTES] = {0};
 
 	BuildWWVBFrame((time_t)1709164800, signal); // 2024-02-29 00:00 UTC
 
@@ -349,7 +364,7 @@ TEST_CASE("BuildWWVBFrame encodes leap-day rollover correctly", "[main][frame]")
 TEST_CASE("BuildWWVBFrame encodes non-leap Feb rollover correctly", "[main][frame]")
 {
 	reset_test_fakes();
-	uint8_t signal[60] = {0};
+	uint8_t signal[WWVB_FRAME_BYTES] = {0};
 
 	BuildWWVBFrame((time_t)1740787200, signal); // 2025-03-01 00:00 UTC
 
@@ -790,7 +805,7 @@ static void build_frame_at(time_t when, uint8_t *signal)
 
 TEST_CASE("BuildWWVBFrame DST bits across the 2026 DST start", "[main][frame][dst]")
 {
-	uint8_t signal[60];
+	uint8_t signal[WWVB_FRAME_BYTES];
 
 	build_frame_at((time_t)1772884800, signal); // 2026-03-07 12:00 UTC, day before
 	TEST_ASSERT_EQUAL_INT(66, decode_day_of_year(signal));
@@ -810,7 +825,7 @@ TEST_CASE("BuildWWVBFrame DST bits across the 2026 DST start", "[main][frame][ds
 
 TEST_CASE("BuildWWVBFrame DST bits across the 2026 DST end", "[main][frame][dst]")
 {
-	uint8_t signal[60];
+	uint8_t signal[WWVB_FRAME_BYTES];
 
 	build_frame_at((time_t)1793448000, signal); // 2026-10-31 12:00 UTC, DST in effect
 	TEST_ASSERT_EQUAL_INT(304, decode_day_of_year(signal));
@@ -826,6 +841,89 @@ TEST_CASE("BuildWWVBFrame DST bits across the 2026 DST end", "[main][frame][dst]
 	TEST_ASSERT_EQUAL_INT(306, decode_day_of_year(signal));
 	TEST_ASSERT_EQUAL_UINT8(0, signal[57]);
 	TEST_ASSERT_EQUAL_UINT8(0, signal[58]);
+}
+
+#if CONFIG_WWVB_PHASE_MODULATION
+// Phase-modulated time code helpers: read fields back out of the phase half of a frame buffer.
+static uint32_t decode_pm_minutes(const uint8_t *frame)
+{
+	const uint8_t *p = frame + WWVB_PHASE_OFFSET;
+	uint32_t t = (uint32_t)p[18] << 25;
+	for (int i = 0; i < 9; i++)
+		t |= (uint32_t)p[20 + i] << (24 - i);
+	for (int i = 0; i < 9; i++)
+		t |= (uint32_t)p[30 + i] << (15 - i);
+	for (int i = 0; i < 7; i++)
+		t |= (uint32_t)p[40 + i] << (6 - i);
+	return t;
+}
+
+static uint8_t decode_pm_dst_ls(const uint8_t *frame)
+{
+	const uint8_t *p = frame + WWVB_PHASE_OFFSET;
+	return (uint8_t)((p[47] << 4) | (p[48] << 3) | (p[50] << 2) | (p[51] << 1) | p[52]);
+}
+
+TEST_CASE("BuildWWVBFrame adds the phase time code for the same minute", "[main][frame][pm]")
+{
+	static const uint8_t sync_T[13] = {0, 0, 1, 1, 1, 0, 1, 1, 0, 1, 0, 0, 0};
+	reset_test_fakes();
+	uint8_t signal[WWVB_FRAME_BYTES];
+
+	BuildWWVBFrame(MINUTE0, signal); // 2026-01-01 00:00 UTC
+
+	const uint8_t *p = signal + WWVB_PHASE_OFFSET;
+	TEST_ASSERT_EQUAL_UINT8_ARRAY(sync_T, p, 13);
+	TEST_ASSERT_EQUAL_UINT32(wwvbMinutesSince2000((int64_t)MINUTE0), decode_pm_minutes(signal));
+	TEST_ASSERT_EQUAL_UINT8(p[46], p[19]); // time[0] repeated
+	TEST_ASSERT_EQUAL_HEX8(0x08, decode_pm_dst_ls(signal)); // 01000: DST not in effect
+	TEST_ASSERT_EQUAL_UINT8(0, p[49]);                       // no NIST notice
+	TEST_ASSERT_EQUAL_UINT8(0, p[59]);
+	uint8_t dst_next = (uint8_t)((p[53] << 5) | (p[54] << 4) | (p[55] << 3) | (p[56] << 2) | (p[57] << 1) | p[58]);
+	TEST_ASSERT_EQUAL_HEX8(WWVB_PM_DST_NEXT_US, dst_next);
+	// The amplitude half is unchanged by the phase code
+	TEST_ASSERT_EQUAL_UINT8(2, signal[0]);
+	TEST_ASSERT_EQUAL_INT(26, decode_year_2digit(signal));
+}
+
+TEST_CASE("BuildWWVBFrame phase DST state follows bits 57 and 58", "[main][frame][dst][pm]")
+{
+	uint8_t signal[WWVB_FRAME_BYTES];
+
+	build_frame_at((time_t)1772971200, signal); // 2026-03-08 12:00 UTC, DST begins today
+	TEST_ASSERT_EQUAL_HEX8(0x16, decode_pm_dst_ls(signal)); // 10110
+	build_frame_at((time_t)1773057600, signal); // 2026-03-09 12:00 UTC, DST in effect
+	TEST_ASSERT_EQUAL_HEX8(0x03, decode_pm_dst_ls(signal)); // 00011
+	build_frame_at((time_t)1793534400, signal); // 2026-11-01 12:00 UTC, DST ends today
+	TEST_ASSERT_EQUAL_HEX8(0x15, decode_pm_dst_ls(signal)); // 10101
+	build_frame_at((time_t)1793620800, signal); // 2026-11-02 12:00 UTC, standard time
+	TEST_ASSERT_EQUAL_HEX8(0x08, decode_pm_dst_ls(signal)); // 01000
+}
+#endif
+
+TEST_CASE("Carrier restore applies the second's phase bit", "[main][isr][pm]")
+{
+	reset_test_fakes();
+	activeFrameMinute = MINUTE0;
+	activeWWVBBuffer[7] = 1;
+	activeWWVBBuffer[WWVB_PHASE_OFFSET + 7] = 1;
+	set_system_time(MINUTE0 + 7, 150);
+	TimerSecond_ISR(NULL);
+	TimerSignalReenable_ISR(NULL);
+
+	TEST_ASSERT_EQUAL_UINT32(WWVB_DUTY_FULL, g_fakes.ledc_last_duty);
+	TEST_ASSERT_EQUAL_UINT32(WWVB_HPOINT_INVERTED, g_fakes.ledc_last_hpoint);
+
+	activeWWVBBuffer[8] = 0;
+	activeWWVBBuffer[WWVB_PHASE_OFFSET + 8] = 0;
+	set_system_time(MINUTE0 + 8, 150);
+	TimerSecond_ISR(NULL);
+	TEST_ASSERT_EQUAL_UINT32(WWVB_DUTY_REDUCED, g_fakes.ledc_last_duty); // carrier off, phase unchanged
+	TEST_ASSERT_EQUAL_UINT32(1, g_fakes.ledc_hpoint_calls);
+	TimerSignalReenable_ISR(NULL);
+
+	TEST_ASSERT_EQUAL_UINT32(WWVB_DUTY_FULL, g_fakes.ledc_last_duty);
+	TEST_ASSERT_EQUAL_UINT32(WWVB_HPOINT_NORMAL, g_fakes.ledc_last_hpoint);
 }
 
 TEST_CASE("get_device_service_name formats PROV suffix from MAC", "[main][wifi]")

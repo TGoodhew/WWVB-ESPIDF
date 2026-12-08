@@ -4,6 +4,7 @@
 
 #include "esp_task_wdt.h"
 #include "unity.h"
+#include "../../main/wwvb_codec.h"
 
 void app_main(void)
 {
@@ -238,4 +239,66 @@ TEST_CASE("setMarkersAndIndicators leaves non-marker fields untouched", "[wwvb]"
             TEST_ASSERT_EQUAL_HEX8(0xAA, signal[i]);
         }
     }
+}
+
+// ---- Phase-modulated time code (NIST Enhanced WWVB Broadcast Format, Rev 1.01) ----
+
+TEST_CASE("wwvbMinutesSince2000 matches the NIST examples", "[wwvb][pm]")
+{
+    TEST_ASSERT_EQUAL_UINT32(0, wwvbMinutesSince2000(946684800LL));              // 2000-01-01 00:00 UTC
+    TEST_ASSERT_EQUAL_UINT32(6578970, wwvbMinutesSince2000(1341423000LL));       // 2012-07-04 17:30 UTC (Table 10)
+    TEST_ASSERT_EQUAL_UINT32(8717610, wwvbMinutesSince2000(1469741400LL));       // 2016-07-28 21:30 UTC (section 4.3)
+}
+
+TEST_CASE("wwvbTimeParity matches the NIST example", "[wwvb][pm]")
+{
+    TEST_ASSERT_EQUAL_HEX8(0x12, wwvbTimeParity(6578970)); // 10010 (Table 10)
+    TEST_ASSERT_EQUAL_HEX8(0x00, wwvbTimeParity(0));
+    // Each single time-word bit changes the parity: the Hamming code can locate a one-bit error
+    for (int bit = 0; bit < 26; bit++)
+        TEST_ASSERT_NOT_EQUAL(0, wwvbTimeParity(1u << bit));
+}
+
+TEST_CASE("wwvbDstLsCode follows Table 4 with no leap second", "[wwvb][pm]")
+{
+    TEST_ASSERT_EQUAL_HEX8(0x08, wwvbDstLsCode(false, false)); // 01000 DST not in effect
+    TEST_ASSERT_EQUAL_HEX8(0x16, wwvbDstLsCode(true, false));  // 10110 DST starts today
+    TEST_ASSERT_EQUAL_HEX8(0x03, wwvbDstLsCode(true, true));   // 00011 DST in effect
+    TEST_ASSERT_EQUAL_HEX8(0x15, wwvbDstLsCode(false, true));  // 10101 DST ends today
+}
+
+TEST_CASE("encodePhaseFrame reproduces the NIST Table 10 example frame", "[wwvb][pm]")
+{
+    // 2012-07-04 17:30 UTC: DST in effect, next change 1st Sunday of November, notice bit set.
+    // NIST sets the reserved bits 29 and 39 to 0 and 1 in this example; this encoder sends both as 0.
+    static const uint8_t expected[60] = {
+        0, 0, 1, 1, 1, 0, 1, 1, 0, 1,
+        0, 0, 0, 1, 0, 0, 1, 0, 0, 0,
+        0, 0, 1, 1, 0, 0, 1, 0, 0, 0,
+        0, 1, 1, 0, 0, 0, 1, 1, 0, 0 /* NIST: 1 */,
+        0, 0, 1, 1, 0, 1, 0, 0, 0, 1,
+        0, 1, 1, 0, 1, 1, 0, 1, 1, 0,
+    };
+    uint8_t phase[60];
+    memset(phase, 0xAA, sizeof(phase));
+
+    encodePhaseFrame(6578970, true, true, WWVB_PM_DST_NEXT_US, true, phase);
+
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(expected, phase, 60);
+}
+
+TEST_CASE("encodePhaseFrame only writes 0 and 1", "[wwvb][pm]")
+{
+    uint8_t phase[60];
+    memset(phase, 0xAA, sizeof(phase));
+
+    encodePhaseFrame(0x3FFFFFF, false, true, 0x3F, false, phase);
+
+    for (int i = 0; i < 60; i++)
+        TEST_ASSERT_TRUE(phase[i] <= 1);
+    TEST_ASSERT_EQUAL_UINT8(1, phase[18]); // time[25]
+    TEST_ASSERT_EQUAL_UINT8(1, phase[19]); // time[0] repeated
+    TEST_ASSERT_EQUAL_UINT8(0, phase[29]);
+    TEST_ASSERT_EQUAL_UINT8(0, phase[39]);
+    TEST_ASSERT_EQUAL_UINT8(0, phase[59]);
 }

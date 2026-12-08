@@ -63,6 +63,16 @@
 #define WWVB_DUTY_FULL 1
 // LEDC duty for reduced carrier: output held low (never floated, so a resonant coil can't kick back)
 #define WWVB_DUTY_REDUCED 0
+// LEDC hpoint for each carrier phase. At 1-bit resolution, moving the high half of the cycle by one
+// count inverts the carrier: a 180 degree phase flip at the same frequency.
+#define WWVB_HPOINT_NORMAL 0
+#define WWVB_HPOINT_INVERTED 1
+
+// A frame buffer holds the 60 amplitude symbols (0, 1, or 2 for a marker) followed by the 60
+// phase bits (CONFIG_WWVB_PHASE_MODULATION; all 0 when it is off).
+#define WWVB_FRAME_SLOTS 60
+#define WWVB_PHASE_OFFSET WWVB_FRAME_SLOTS
+#define WWVB_FRAME_BYTES (2 * WWVB_FRAME_SLOTS)
 
 // Function Prototypes - I wanted to keep this as a single file if people wanted to grab it and drop it into their projects
 void TimerSignalReenable_ISR(void *param);
@@ -102,8 +112,8 @@ static const uint64_t status_led_blink_period_us = 1000000ULL / (2ULL * (uint64_
 #if CONFIG_WWVB_STATUS_HEARTBEAT_ENABLE
 static const uint64_t status_heartbeat_period_us = 1000000ULL / (2ULL * (uint64_t)CONFIG_WWVB_STATUS_HEARTBEAT_HZ);
 #endif
-uint8_t WWVBBufferA[60] = {0};
-uint8_t WWVBBufferB[60] = {0};
+uint8_t WWVBBufferA[WWVB_FRAME_BYTES] = {0};
+uint8_t WWVBBufferB[WWVB_FRAME_BYTES] = {0};
 uint8_t *activeWWVBBuffer = WWVBBufferA;
 uint8_t *stagingWWVBBuffer = WWVBBufferB;
 // UTC start (seconds since the epoch) of the minute each buffer encodes, or -1 if it holds no frame.
@@ -120,6 +130,8 @@ volatile bool stagingFrameReady = false;
 volatile bool transmissionStarted = false;
 // Whether the last tick was allowed to transmit (CONFIG_WWVB_TX_WINDOW_ENABLE), to log changes.
 static bool txAllowed = true;
+// Carrier phase (LEDC hpoint) the restore timer applies when it brings the carrier back this second.
+static volatile uint32_t restoreHpoint = WWVB_HPOINT_NORMAL;
 TaskHandle_t frameBuilderTaskHandle = NULL;
 
 // Slot at which the frame builder is asked to build the next minute's frame.
@@ -541,7 +553,7 @@ void BuildWWVBFrame(time_t minuteStart, uint8_t *signal)
     struct tm utcTime;
     gmtime_r(&minuteStart, &utcTime);
 
-    memset(signal, 0, 60);
+    memset(signal, 0, WWVB_FRAME_BYTES);
     encodeYear(utcTime.tm_year + 1900, signal);
     encodeDayOfYear(utcTime.tm_yday + 1, signal);
     encodeHour(utcTime.tm_hour, signal);
@@ -555,6 +567,12 @@ void BuildWWVBFrame(time_t minuteStart, uint8_t *signal)
     int frameYear = utcTime.tm_year + 1900;
     int frameDay = utcTime.tm_yday + 1;
     setDST(isDstAtStartOfUtcDay(frameYear, frameDay), isDaylightSavingTime(frameYear, frameDay), signal);
+
+#if CONFIG_WWVB_PHASE_MODULATION
+    // The PM DST state bits dst_on[1] and dst_on[0] follow legacy bits 57 and 58. No NIST notice.
+    encodePhaseFrame(wwvbMinutesSince2000((int64_t)minuteStart), signal[57], signal[58],
+                     WWVB_PM_DST_NEXT_US, false, signal + WWVB_PHASE_OFFSET);
+#endif
 }
 
 void SetupTimers()
@@ -604,11 +622,14 @@ void TimerHeartbeat_ISR(void *param)
 }
 #endif
 
-// Restores the 50% duty full carrier at the end of each symbol's reduced-carrier period
+// Restores the 50% duty full carrier at the end of each symbol's reduced-carrier period, in this
+// second's phase. The phase changes only here, while the carrier is off, so the flip is clean; the
+// receiver reads the phase from the full-power part (NIST puts the flip 100 ms into the second,
+// which is always inside our 200-800 ms off period).
 void IRAM_ATTR TimerSignalReenable_ISR(void *param)
 {
     (void)param;
-    ESP_ERROR_CHECK(ledc_set_duty(ledc_channel.speed_mode, ledc_channel.channel, WWVB_DUTY_FULL));
+    ESP_ERROR_CHECK(ledc_set_duty_with_hpoint(ledc_channel.speed_mode, ledc_channel.channel, WWVB_DUTY_FULL, restoreHpoint));
     ESP_ERROR_CHECK(ledc_update_duty(ledc_channel.speed_mode, ledc_channel.channel));
 }
 
@@ -754,6 +775,7 @@ void TransmitSecond(time_t second)
             reduced_us = 200000; // 0: 0.2 s reduced carrier
             break;
         }
+        restoreHpoint = activeWWVBBuffer[WWVB_PHASE_OFFSET + s] ? WWVB_HPOINT_INVERTED : WWVB_HPOINT_NORMAL;
         ESP_ERROR_CHECK(esp_timer_start_once(TimerCarrierRestore, reduced_us));
 
 #ifdef WWVBDEBUG
