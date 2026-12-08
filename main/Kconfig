@@ -124,14 +124,15 @@ menu "WWVB Emulator Configuration"
             phase-modulation receiver has decoded it yet.
 
     config WWVB_WIFI_RETRY_LIMIT
-        int "WiFi reconnect retry limit"
+        int "WiFi quick reconnect attempts"
         range 0 100
         default 10
         help
-            Number of reconnect attempts after a WiFi disconnect before
-            setting WIFI_FAIL_BIT. The count restarts each time the device
-            connects. Once the attempts run out, the firmware stops trying
-            to reconnect until it is reset.
+            Number of times in a row the firmware tries to reconnect straight
+            away after a WiFi disconnect or a failed connection. After that
+            it keeps trying, but less often: after 5 s, then doubling up to
+            once every 5 minutes, for as long as it runs. Connecting again
+            resets both.
 
     config WWVB_TX_WINDOW_ENABLE
         bool "Transmit only in a nightly window (neighbour courtesy)"

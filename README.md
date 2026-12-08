@@ -257,7 +257,7 @@ Default values from `main/Kconfig`:
 - Continuous-carrier test mode: `off` (see [Measuring the carrier frequency](#measuring-the-carrier-frequency))
 - Phase-modulated time code: `off` (experimental; `sdkconfig.pm.defaults` turns it on, see
   [Phase modulation (experimental)](#phase-modulation-experimental))
-- Wi-Fi retry limit: `10`
+- Quick Wi-Fi reconnect attempts: `10`
 
 For example, you can override these defaults in your project's `sdkconfig` with:
 
@@ -273,6 +273,8 @@ Other configuration details that are hardcoded in source:
   (128 ms) and limit (±500 ppm) are set in `main/ntp_math.h`.
 - `WWVBDEBUG`, defined at the top of `main/main.c`, prints each symbol as it is sent and the time
   at the end of each minute. Comment it out for a quieter log.
+- After the quick reconnect attempts, Wi-Fi reconnects with a delay doubling from 5 s to 5 minutes
+  (`WIFI_BACKOFF_FIRST_MS` and `WIFI_BACKOFF_MAX_MS` in `main/main.c`).
 - The next minute's frame is built from second 30 (`WWVB_BUILD_NEXT_FRAME_SLOT` in `main/main.c`).
 - The LEDC duty resolution is `1-bit`, clocked from the 80 MHz APB clock (see [Expected readings](#expected-readings)).
 - The provisioning BLE service UUID is set in `main/main.c`.
@@ -369,7 +371,7 @@ What exists in the codebase today:
   `main/wwvb_codec.c`.
 - `test/main/main_under_test.c` includes `main/main.c` directly with macro-based test doubles for timers, GPIO, LEDC, task notify, Wi-Fi, and event groups.
 - `test/main/test_ntp.c` tests the NTP packet handling and sample filter in `main/ntp_math.c`.
-- There are `75` `TEST_CASE(...)` definitions across those three files, 8 of them for the
+- There are `78` `TEST_CASE(...)` definitions across those three files, 8 of them for the
   phase-modulated time code (tagged `[pm]`) and 16 for NTP (tagged `[ntp]`, 6 of those for the
   crystal frequency correction, `[freq]`).
 - `test/sdkconfig.defaults` turns on `CONFIG_WWVB_TX_WINDOW_ENABLE` and
@@ -771,12 +773,17 @@ limits when it's on.
 
 - Watch for `retry to connect to the AP` messages in the serial log.
 - Check SSID and password entered during provisioning.
-- Review `CONFIG_WWVB_WIFI_RETRY_LIMIT` if you want more or fewer reconnect attempts.
-- If retries are exhausted, the code sets `WIFI_FAIL_BIT` and stops trying to reconnect until the
-  board is reset. Nothing acts on `WIFI_FAIL_BIT` yet: at boot, `app_main()` keeps waiting on
-  `WIFI_CONNECTED_BIT`, and after a later disconnect the firmware keeps transmitting from its own
-  clock, without NTP corrections (or, with the transmit window on, stops once the last sync is
-  older than `CONFIG_WWVB_TX_MAX_SYNC_AGE_HOURS`).
+- Each failed attempt is logged as `connect to the AP fail (reason N)`. The reason is ESP-IDF's
+  `wifi_err_reason_t`: for example 201 means the access point wasn't found, and 15 usually means a
+  wrong password.
+- After `CONFIG_WWVB_WIFI_RETRY_LIMIT` quick attempts (10 by default) the firmware keeps trying,
+  logging `Wi-Fi still down, trying again in N s`. The delay doubles from 5 s up to 5 minutes and
+  resets once it connects, so the board reconnects by itself after a router reboot or a power cut,
+  within 5 minutes of the access point coming back.
+- While Wi-Fi is down the firmware keeps transmitting from its own clock, using the crystal
+  correction it has learned, without NTP corrections. With the transmit window on, it stops once
+  the last sync is older than `CONFIG_WWVB_TX_MAX_SYNC_AGE_HOURS`, and starts again after the next
+  sync.
 
 ### Time never synchronizes
 
