@@ -701,14 +701,36 @@ Measured across the coil with a 10× probe (set the scope channel to 10× as wel
 - **Little of that current radiates.** With no resonating capacitor, the coil current is mostly
   DC plus a small 60 kHz ripple, and only the 60 kHz part produces the field the clock receives.
 
-### Recommended driver
+### Drive options
+
+![Antenna drive options A to D](images/AntennaDriveOptions.png)
+
+*The four hookups, with values for a ~1.5 mH clock-kit coil. Only A's coil voltage has been
+measured; all the currents and gains are estimates. Green parts are added; the dashed orange
+capacitor is removed. Source: `images/AntennaDriveOptions.svg`. The plan for building and
+measuring each one is in issue #74.*
+
+- **A. Today:** the coil straight from GPIO26, as measured above. If the kit's 4.7 nF capacitor is
+  fitted across the coil, remove it: in parallel, every edge of the square wave dumps into it
+  through the pin.
+- **B. No new board:** 33 Ω and a series 4.7 nF C0G capacitor between GPIO26 and the coil. The
+  resistor should keep the pin current to about 36 mA, and the series capacitor tunes out the
+  coil's reactance, so the pin shouldn't be pulled below ground. About +20 dB, roughly 2× the range.
+- **C. Gate driver:** described below. About 0.3 A, +38 dB, roughly 4× the range. No firmware
+  change needed.
+- **D. H-bridge (DRV8833):** 0.5–1 A from 5–9 V, for a bigger antenna than the kit coil. **Not
+  supported by the firmware yet.** It needs a second output (IO25) driven as the inverse of GPIO26,
+  and both inputs high (brake) when the carrier is off. Today's off state, GPIO26 low, would leave
+  an inverted IO25 high and drive the bridge instead of stopping it.
+
+### Recommended driver (option C)
 
 To fix both problems, drive the coil from a proper driver and series-resonate it at 60 kHz:
 
-- **Driver:** a MOSFET gate driver such as a TC4420 or UCC27524 running from 5 V, or an H-bridge
-  such as a DRV8833, fed from GPIO26. The firmware already holds the output low during
-  reduced-carrier periods instead of floating it, so the driver never sees an open input while the
-  tank is ringing.
+- **Driver:** a MOSFET gate driver such as a TC4420 or UCC27524 running from 5 V, fed from
+  GPIO26, with 10 µF and 100 nF decoupling at its supply pin. The firmware already holds the output
+  low during reduced-carrier periods instead of floating it, so the driver never sees an open input
+  while the tank is ringing.
 - **Series capacitor:** C = 1 / ((2π × 60 kHz)² × L). For a typical 1.5 mH clock rod that's about
   4.7 nF. Use a C0G/NP0 or polypropylene capacitor rated for **630 V or more**: at resonance the
   coil and capacitor each carry a large voltage, about 170 V at 0.3 A through 1.5 mH.
