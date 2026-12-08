@@ -893,7 +893,7 @@ void HealthCheck_ISR()
     int64_t swap_age_ms = (runtime_metrics.last_frame_swapped_ms > 0) ? (now_ms - runtime_metrics.last_frame_swapped_ms) : -1;
 
     runtime_metrics.uptime_sec = esp_timer_get_time() / 1000000;
-    ESP_LOGI("HEALTH", "Up:%llu sec|Frm:gen=%lu sw=%lu rebuilt=%lu genAge=%lldms swAge=%lldms|Tick:last=%lldus maxJit=%lldus off=%lldus maxOff=%lldus dup=%lu|Min:last=%lldus maxDrift=%lldus|WiFi:dis=%lu con=%lu st=%d|SNTP:syn=%lu step=%lldus rtt=%lldus",
+    ESP_LOGI("HEALTH", "Up:%llu sec|Frm:gen=%lu sw=%lu rebuilt=%lu genAge=%lldms swAge=%lldms|Tick:last=%lldus maxJit=%lldus off=%lldus maxOff=%lldus dup=%lu|Min:last=%lldus maxDrift=%lldus|WiFi:dis=%lu con=%lu st=%d|SNTP:syn=%lu step=%lldus rtt=%lldus freq=%+ldppb",
              runtime_metrics.uptime_sec,
              runtime_metrics.frames_generated,
              runtime_metrics.frames_swapped,
@@ -912,7 +912,8 @@ void HealthCheck_ISR()
              wifi_state,
              runtime_metrics.sntp_syncs,
              runtime_metrics.last_sntp_step_us,
-             runtime_metrics.last_sntp_rtt_us);
+             runtime_metrics.last_sntp_rtt_us,
+             (long)ntp_client_frequency_ppb());
 }
 
 void ZeroCarrier()

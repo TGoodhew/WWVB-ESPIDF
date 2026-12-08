@@ -136,6 +136,54 @@ static int64_t error_bound_us(const ntp_sample_t *sample, int64_t now_local_us)
     return sample->rtt_us / 2 + (age_us * NTP_FILTER_DRIFT_PPM) / 1000000;
 }
 
+void ntp_clock_init(ntp_clock_t *clock)
+{
+    memset(clock, 0, sizeof(*clock));
+}
+
+int64_t ntp_clock_utc_at(const ntp_clock_t *clock, int64_t local_us)
+{
+    int64_t elapsed_us = local_us - clock->local_us;
+    return clock->utc_us + elapsed_us + (elapsed_us * clock->freq_ppb) / 1000000000LL;
+}
+
+int64_t ntp_clock_update(ntp_clock_t *clock, const ntp_sample_t *sample)
+{
+    if (!clock->set)
+    {
+        clock->set = true;
+        clock->local_us = sample->local_us;
+        clock->utc_us = sample->utc_us;
+        clock->first_local_us = sample->local_us;
+        return 0;
+    }
+
+    int64_t residual_us = sample->utc_us - ntp_clock_utc_at(clock, sample->local_us);
+    int64_t residual_abs_us = (residual_us < 0) ? -residual_us : residual_us;
+    if (sample->local_us > clock->local_us && residual_abs_us <= NTP_FREQ_MAX_RESIDUAL_US)
+    {
+        // The residual is (frequency error x interval) plus the noise of two samples. Adding
+        // residual / tau to the frequency removes interval / tau of the error each time, so the
+        // frequency settles over tau, and the noise mostly cancels from one sample to the next.
+        int64_t tau_us = sample->local_us - clock->first_local_us;
+        if (tau_us < NTP_FREQ_TAU_MIN_S * 1000000LL)
+            tau_us = NTP_FREQ_TAU_MIN_S * 1000000LL;
+        if (tau_us > NTP_FREQ_TAU_MAX_S * 1000000LL)
+            tau_us = NTP_FREQ_TAU_MAX_S * 1000000LL;
+
+        int64_t freq_ppb = clock->freq_ppb + (residual_us * 1000000000LL) / tau_us;
+        if (freq_ppb > NTP_FREQ_MAX_PPB)
+            freq_ppb = NTP_FREQ_MAX_PPB;
+        if (freq_ppb < -NTP_FREQ_MAX_PPB)
+            freq_ppb = -NTP_FREQ_MAX_PPB;
+        clock->freq_ppb = (int32_t)freq_ppb;
+    }
+
+    clock->local_us = sample->local_us;
+    clock->utc_us = sample->utc_us;
+    return residual_us;
+}
+
 bool ntp_filter_best(const ntp_filter_t *filter, int64_t now_local_us, ntp_sample_t *best)
 {
     if (filter->count == 0)

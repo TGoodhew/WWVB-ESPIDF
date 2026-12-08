@@ -26,10 +26,15 @@ static const char *TAG = "SNTP";
 // Above the frame builder, so the task wakes as soon as a reply arrives and the receive time is
 // taken without delay. Below lwIP's tcpip task.
 #define NTP_TASK_PRIORITY 10
+// How often system time is put back on the clock model between NTP requests. At a 12 ppm crystal
+// error that is a 12 us correction each time.
+#define NTP_DISCIPLINE_INTERVAL_MS 1000
 
 static const char *s_server;
 static uint32_t s_poll_seconds;
 static ntp_sync_cb_t s_on_sync;
+static ntp_clock_t s_clock;
+static volatile int32_t s_freq_ppb;
 
 static bool ResolveServer(struct sockaddr_in *addr)
 {
@@ -118,12 +123,45 @@ static void LogSample(const ntp_sample_t *sample, bool synced)
              system_us - ntp_sample_utc_at(sample, local_us));
 }
 
-static void SetClock(const ntp_sample_t *sample)
+// Set system time from the clock model.
+static struct timeval SetSystemTime(void)
 {
-    int64_t utc_us = ntp_sample_utc_at(sample, esp_timer_get_time());
+    int64_t utc_us = ntp_clock_utc_at(&s_clock, esp_timer_get_time());
     struct timeval tv = {.tv_sec = (time_t)(utc_us / 1000000), .tv_usec = (suseconds_t)(utc_us % 1000000)};
     settimeofday(&tv, NULL);
+    return tv;
+}
+
+static void UseSample(const ntp_sample_t *sample)
+{
+    bool first = !s_clock.set;
+    int64_t residual_us = ntp_clock_update(&s_clock, sample);
+    s_freq_ppb = s_clock.freq_ppb;
+    struct timeval tv = SetSystemTime();
+    if (!first)
+    {
+        ESP_LOGI(TAG, "Clock was %+lld us from the reply; crystal correction now %+ld ppb",
+                 -residual_us, (long)s_clock.freq_ppb);
+    }
     s_on_sync(&tv, sample->rtt_us);
+}
+
+// Wait, keeping system time on the clock model (once there is one) so it doesn't drift with the
+// board crystal.
+static void WaitDisciplined(uint32_t wait_ms)
+{
+    TickType_t last_wake = xTaskGetTickCount();
+    uint32_t waited_ms = 0;
+    while (waited_ms < wait_ms)
+    {
+        uint32_t step_ms = wait_ms - waited_ms;
+        if (step_ms > NTP_DISCIPLINE_INTERVAL_MS)
+            step_ms = NTP_DISCIPLINE_INTERVAL_MS;
+        xTaskDelayUntil(&last_wake, pdMS_TO_TICKS(step_ms));
+        waited_ms += step_ms;
+        if (s_clock.set)
+            SetSystemTime();
+    }
 }
 
 static void NtpClientTask(void *param)
@@ -146,7 +184,7 @@ static void NtpClientTask(void *param)
             if (sock < 0)
             {
                 ESP_LOGE(TAG, "Could not open a UDP socket (errno %d)", errno);
-                vTaskDelay(pdMS_TO_TICKS(NTP_RESOLVE_RETRY_MS));
+                WaitDisciplined(NTP_RESOLVE_RETRY_MS);
                 continue;
             }
         }
@@ -154,7 +192,7 @@ static void NtpClientTask(void *param)
         {
             if (!ResolveServer(&server))
             {
-                vTaskDelay(pdMS_TO_TICKS(NTP_RESOLVE_RETRY_MS));
+                WaitDisciplined(NTP_RESOLVE_RETRY_MS);
                 continue;
             }
             resolved = true;
@@ -166,7 +204,7 @@ static void NtpClientTask(void *param)
         for (int i = 0; i < requests; i++)
         {
             if (i > 0)
-                vTaskDelay(pdMS_TO_TICKS(NTP_BURST_SPACING_MS));
+                WaitDisciplined(NTP_BURST_SPACING_MS);
             ntp_sample_t sample;
             if (QueryServer(sock, &server, &sample))
             {
@@ -186,7 +224,7 @@ static void NtpClientTask(void *param)
         if (ntp_filter_best(&filter, esp_timer_get_time(), &best) &&
             (!synced || best.local_us > last_used_local_us))
         {
-            SetClock(&best);
+            UseSample(&best);
             last_used_local_us = best.local_us;
             synced = true;
         }
@@ -196,7 +234,7 @@ static void NtpClientTask(void *param)
             ESP_LOGW(TAG, "%d NTP requests unanswered, looking %s up again", failures, s_server);
             resolved = false;
         }
-        vTaskDelay(pdMS_TO_TICKS(synced ? s_poll_seconds * 1000UL : NTP_BURST_SPACING_MS));
+        WaitDisciplined(synced ? s_poll_seconds * 1000UL : NTP_BURST_SPACING_MS);
     }
 }
 
@@ -205,5 +243,11 @@ void ntp_client_start(const char *server, uint32_t poll_seconds, ntp_sync_cb_t o
     s_server = server;
     s_poll_seconds = poll_seconds;
     s_on_sync = on_sync;
+    ntp_clock_init(&s_clock);
     xTaskCreatePinnedToCore(NtpClientTask, "NTPClient", NTP_TASK_STACK, NULL, NTP_TASK_PRIORITY, NULL, tskNO_AFFINITY);
+}
+
+int32_t ntp_client_frequency_ppb(void)
+{
+    return s_freq_ppb;
 }
