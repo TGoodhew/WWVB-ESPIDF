@@ -130,6 +130,8 @@ void LogCurrentTime();
 static void wifi_event_handler(void* arg, esp_event_base_t event_base, int32_t event_id, void* event_data);
 static void get_device_service_name(char *service_name, size_t max);
 static void KeepWiFiAwake(void);
+static void WiFiRetry_Callback(void *param);
+static void ScheduleWiFiRetry(void);
 void Setup60KHzOutput();
 void SNTP_callback(const struct timeval *tv, int64_t rtt_us);
 void HealthCheck_ISR();
@@ -180,12 +182,19 @@ TaskHandle_t frameBuilderTaskHandle = NULL;
 // Wi-Fi and BLE provisioning state
 bool is_provisioned = false;            // Wi-Fi credentials are already stored in NVS
 bool provisioning_in_progress = false;  // BLE provisioning is running; don't connect yet
-int s_retry_num = 0;                    // reconnect attempts since the last successful connection
+int s_retry_num = 0;                    // quick reconnect attempts since the last successful connection
 // FreeRTOS event group app_main() waits on. The event handler sets WIFI_CONNECTED_BIT when an IP
-// address is assigned, and WIFI_FAIL_BIT when it has run out of reconnect attempts.
+// address is assigned.
 EventGroupHandle_t s_wifi_event_group;
 const int WIFI_CONNECTED_BIT = BIT0;
-const int WIFI_FAIL_BIT = BIT1;
+
+// Reconnecting after the quick retries. If CONFIG_WWVB_WIFI_RETRY_LIMIT attempts in a row fail, the
+// access point is probably down (a router reboot or a power cut), so the firmware keeps trying, but
+// less often: after 5 s, then 10 s, 20 s and so on, doubling up to 5 minutes between attempts.
+// Connecting again resets both the quick retries and the delay.
+#define WIFI_BACKOFF_FIRST_MS 5000
+#define WIFI_BACKOFF_MAX_MS 300000
+static uint32_t wifi_backoff_ms = 0; // delay before the next slow attempt; 0 until the quick retries run out
 
 // Wi-Fi connection state, reported as st= in the HEALTH log line (0, 1 or 2)
 typedef enum
@@ -240,6 +249,9 @@ esp_timer_handle_t TimerSyncWait = NULL;
 // Slow status LED blink once the time is set and transmission has started
 esp_timer_handle_t TimerHeartbeat = NULL;
 #endif
+
+// One-shot: the next slow Wi-Fi reconnect attempt (created in SetupWiFi())
+esp_timer_handle_t TimerWiFiRetry = NULL;
 
 // LEDC channel driving the 60 kHz carrier on CONFIG_WWVB_OUTPUT_GPIO (set up in Setup60KHzOutput())
 ledc_channel_config_t ledc_channel;
@@ -306,7 +318,8 @@ void app_main(void)
     SetupWiFi();
 
     // Block here until wifi_event_handler() reports an IP address. On a first boot that includes
-    // BLE provisioning, so it can take minutes. If Wi-Fi never connects, the firmware stays here.
+    // BLE provisioning, so it can take minutes. The event handler keeps retrying, so if the access
+    // point is down at boot, the firmware carries on from here once it comes back.
     ESP_LOGI("WiFi", "Waiting for WiFi connection before SNTP initialization");
     xEventGroupWaitBits(s_wifi_event_group,
                         WIFI_CONNECTED_BIT,
@@ -426,6 +439,12 @@ void SetupWiFi()
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     s_wifi_event_group = xEventGroupCreate();
 
+    /* Timer for the slow reconnect attempts once the quick retries have run out */
+    const esp_timer_create_args_t timer_wifi_retry_config = {
+        .callback = &WiFiRetry_Callback,
+        .name = "WiFi Retry"};
+    ESP_ERROR_CHECK(esp_timer_create(&timer_wifi_retry_config, &TimerWiFiRetry));
+
     /* Register our event handler for Wi-Fi, IP and Provisioning related events */
     ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL));
@@ -516,8 +535,9 @@ void SetupWiFi()
 // SetupWiFi()). It runs in the event loop task. In order, a normal boot sees:
 //   WIFI_EVENT_STA_START      Wi-Fi started: connect (unless provisioning is still running)
 //   IP_EVENT_STA_GOT_IP       connected with an IP address: wake app_main() via the event group
-//   WIFI_EVENT_STA_DISCONNECTED  lost the connection: try again, up to CONFIG_WWVB_WIFI_RETRY_LIMIT
-//                             times in a row. After that it stops trying until the next reset.
+//   WIFI_EVENT_STA_DISCONNECTED  lost the connection (or a connection attempt failed): try again
+//                             at once, up to CONFIG_WWVB_WIFI_RETRY_LIMIT times in a row, then
+//                             keep trying with a growing delay (ScheduleWiFiRetry()).
 // A first boot also sees the NETWORK_PROV_EVENT provisioning events before connecting.
 static void wifi_event_handler(void* arg, esp_event_base_t event_base, int32_t event_id, void* event_data)
 {
@@ -534,18 +554,20 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base, int32_t e
     {
         wifi_state = WIFI_STATE_DISCONNECTED;
         runtime_metrics.wifi_disconnects++;
-        if (s_retry_num < wifi_retry_limit) 
+        // The reason code is an ESP-IDF wifi_err_reason_t (for example 201: access point not found).
+        const wifi_event_sta_disconnected_t *disconnected = (const wifi_event_sta_disconnected_t *)event_data;
+        ESP_LOGI("WiFi", "connect to the AP fail (reason %d)", disconnected ? disconnected->reason : -1);
+        if (s_retry_num < wifi_retry_limit)
         {
             ESP_ERROR_CHECK(esp_wifi_connect());
             s_retry_num++;
             ESP_LOGI("WiFi", "retry to connect to the AP (%d/%d)", s_retry_num, wifi_retry_limit);
-        } 
-        else 
-        {
-            xEventGroupSetBits(s_wifi_event_group, WIFI_FAIL_BIT);
         }
-        ESP_LOGI("WiFi","connect to the AP fail");
-    } 
+        else
+        {
+            ScheduleWiFiRetry();
+        }
+    }
     else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) 
     {
         ip_event_got_ip_t* event = (ip_event_got_ip_t*) event_data;
@@ -554,7 +576,11 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base, int32_t e
         {
             runtime_metrics.wifi_reconnects++;
         }
+        // Connected: start over with quick retries next time, and cancel any slow attempt.
         s_retry_num = 0;
+        wifi_backoff_ms = 0;
+        if (esp_timer_is_active(TimerWiFiRetry))
+            ESP_ERROR_CHECK(esp_timer_stop(TimerWiFiRetry));
         // While provisioning, Bluetooth still shares the radio and Wi-Fi must stay in power save.
         // NETWORK_PROV_END turns it off once Bluetooth has been released.
         if (!provisioning_in_progress)
@@ -600,6 +626,37 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base, int32_t e
             default:
                 break;
         }
+    }
+}
+
+// Arm the next slow reconnect attempt, once the quick retries have run out. Each call doubles the
+// delay for the one after, up to WIFI_BACKOFF_MAX_MS. Called from the event handler when an attempt
+// fails, and from WiFiRetry_Callback() if an attempt can't even be started.
+static void ScheduleWiFiRetry(void)
+{
+    if (wifi_backoff_ms == 0)
+        wifi_backoff_ms = WIFI_BACKOFF_FIRST_MS;
+    ESP_LOGW("WiFi", "Wi-Fi still down, trying again in %lu s", (unsigned long)(wifi_backoff_ms / 1000));
+    if (esp_timer_is_active(TimerWiFiRetry))
+        ESP_ERROR_CHECK(esp_timer_stop(TimerWiFiRetry));
+    ESP_ERROR_CHECK(esp_timer_start_once(TimerWiFiRetry, (uint64_t)wifi_backoff_ms * 1000ULL));
+
+    wifi_backoff_ms *= 2;
+    if (wifi_backoff_ms > WIFI_BACKOFF_MAX_MS)
+        wifi_backoff_ms = WIFI_BACKOFF_MAX_MS;
+}
+
+// esp_timer callback: make one slow reconnect attempt. If it fails, the event handler gets
+// WIFI_EVENT_STA_DISCONNECTED and schedules the next one. If the attempt can't be started at all,
+// schedule the next one here, so the retries never stop.
+static void WiFiRetry_Callback(void *param)
+{
+    (void)param;
+    esp_err_t err = esp_wifi_connect();
+    if (err != ESP_OK)
+    {
+        ESP_LOGW("WiFi", "Could not start a reconnect attempt: %s", esp_err_to_name(err));
+        ScheduleWiFiRetry();
     }
 }
 

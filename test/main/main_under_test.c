@@ -111,6 +111,7 @@ typedef struct
 	int notify_calls;
 
 	int wifi_connect_calls;
+	esp_err_t wifi_connect_result; // what the fake esp_wifi_connect() returns (ESP_OK after reset)
 
 	EventBits_t event_bits_or;
 	int event_group_set_calls;
@@ -146,6 +147,7 @@ static void reset_test_fakes(void)
 	lastTickTimerUs = 0;
 	frameBuilderTaskHandle = NULL;
 	s_retry_num = 0;
+	wifi_backoff_ms = 0;
 	provisioning_in_progress = false;
 	wifi_state = WIFI_STATE_DISCONNECTED;
 	memset(&runtime_metrics, 0, sizeof(runtime_metrics));
@@ -153,6 +155,7 @@ static void reset_test_fakes(void)
 	TimerCarrierRestore = (esp_timer_handle_t)0x10;
 	TimerSecond = (esp_timer_handle_t)0x13;
 	TimerSyncWait = (esp_timer_handle_t)0x15;
+	TimerWiFiRetry = (esp_timer_handle_t)0x17;
 #if CONFIG_WWVB_STATUS_HEARTBEAT_ENABLE
 	TimerHeartbeat = (esp_timer_handle_t)0x16;
 #endif
@@ -261,7 +264,7 @@ BaseType_t test_xTaskNotifyGive(TaskHandle_t xTaskToNotify)
 esp_err_t test_esp_wifi_connect(void)
 {
 	g_fakes.wifi_connect_calls++;
-	return ESP_OK;
+	return g_fakes.wifi_connect_result;
 }
 
 EventBits_t test_xEventGroupSetBits(EventGroupHandle_t xEventGroup, const EventBits_t uxBitsToSet)
@@ -995,21 +998,76 @@ TEST_CASE("wifi_event_handler connects on STA_START only when not provisioning",
 	TEST_ASSERT_EQUAL_INT(0, g_fakes.wifi_connect_calls);
 }
 
-TEST_CASE("wifi_event_handler retries and then sets fail bit", "[main][wifi]")
+TEST_CASE("wifi_event_handler retries at once, then schedules a slow retry", "[main][wifi]")
 {
 	reset_test_fakes();
 
-	s_retry_num = 9;
+	// Last quick retry: reconnects straight away
+	s_retry_num = wifi_retry_limit - 1;
 	wifi_event_handler(NULL, WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, NULL);
-	TEST_ASSERT_EQUAL_INT(10, s_retry_num);
+	TEST_ASSERT_EQUAL_INT(wifi_retry_limit, s_retry_num);
 	TEST_ASSERT_EQUAL_INT(1, g_fakes.wifi_connect_calls);
 	TEST_ASSERT_EQUAL_UINT32(1, runtime_metrics.wifi_disconnects);
+	TEST_ASSERT_EQUAL_UINT32(0, (uint32_t)started_once_us(TimerWiFiRetry));
 
+	// Quick retries used up: no immediate attempt, but one is scheduled 5 s later
 	wifi_event_handler(NULL, WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, NULL);
-	TEST_ASSERT_EQUAL_INT(10, s_retry_num);
+	TEST_ASSERT_EQUAL_INT(wifi_retry_limit, s_retry_num);
 	TEST_ASSERT_EQUAL_INT(1, g_fakes.wifi_connect_calls);
-	TEST_ASSERT_NOT_EQUAL(0, g_fakes.event_bits_or & WIFI_FAIL_BIT);
+	TEST_ASSERT_EQUAL_UINT32(5000000UL, (uint32_t)started_once_us(TimerWiFiRetry));
 	TEST_ASSERT_EQUAL_UINT32(2, runtime_metrics.wifi_disconnects);
+}
+
+TEST_CASE("wifi_event_handler slow retries double up to 5 minutes and never stop", "[main][wifi]")
+{
+	static const uint32_t expected_s[MAX_TIMER_STARTS] = {5, 10, 20, 40, 80, 160, 300, 300};
+	reset_test_fakes();
+	s_retry_num = wifi_retry_limit;
+
+	for (int i = 0; i < MAX_TIMER_STARTS; i++)
+		wifi_event_handler(NULL, WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, NULL);
+
+	TEST_ASSERT_EQUAL_INT(MAX_TIMER_STARTS, g_fakes.start_once_calls);
+	for (int i = 0; i < MAX_TIMER_STARTS; i++)
+	{
+		TEST_ASSERT_EQUAL_PTR(TimerWiFiRetry, g_fakes.start_once[i].handle);
+		TEST_ASSERT_EQUAL_UINT32(expected_s[i] * 1000000UL, (uint32_t)g_fakes.start_once[i].timeout_us);
+	}
+	TEST_ASSERT_EQUAL_INT(0, g_fakes.wifi_connect_calls);
+}
+
+TEST_CASE("WiFiRetry_Callback connects, or reschedules if the attempt can't start", "[main][wifi]")
+{
+	reset_test_fakes();
+	WiFiRetry_Callback(NULL);
+	TEST_ASSERT_EQUAL_INT(1, g_fakes.wifi_connect_calls);
+	TEST_ASSERT_EQUAL_INT(0, g_fakes.start_once_calls); // a failure arrives as a disconnect event
+
+	reset_test_fakes();
+	g_fakes.wifi_connect_result = ESP_FAIL;
+	wifi_backoff_ms = 20000;
+	WiFiRetry_Callback(NULL);
+	TEST_ASSERT_EQUAL_INT(1, g_fakes.wifi_connect_calls);
+	TEST_ASSERT_EQUAL_UINT32(20000000UL, (uint32_t)started_once_us(TimerWiFiRetry));
+}
+
+TEST_CASE("wifi_event_handler GOT_IP resets the retries and cancels a slow retry", "[main][wifi]")
+{
+	reset_test_fakes();
+	ip_event_got_ip_t got_ip = {0};
+	s_retry_num = wifi_retry_limit;
+	wifi_backoff_ms = 80000;
+	g_fakes.active_timer_handle = TimerWiFiRetry;
+
+	wifi_event_handler(NULL, IP_EVENT, IP_EVENT_STA_GOT_IP, &got_ip);
+	TEST_ASSERT_EQUAL_INT(0, s_retry_num);
+	TEST_ASSERT_EQUAL_UINT32(0, wifi_backoff_ms);
+	TEST_ASSERT_EQUAL_INT(1, g_fakes.stop_calls);
+
+	// The next drop starts with a quick retry again
+	wifi_event_handler(NULL, WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, NULL);
+	TEST_ASSERT_EQUAL_INT(1, g_fakes.wifi_connect_calls);
+	TEST_ASSERT_EQUAL_INT(1, s_retry_num);
 }
 
 TEST_CASE("wifi_event_handler GOT_IP updates state and counters", "[main][wifi]")
