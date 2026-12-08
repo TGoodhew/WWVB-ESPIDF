@@ -75,8 +75,12 @@ menu "WWVB Emulator Configuration"
 
     config WWVB_PHASE_MODULATION
         bool "Phase-modulated time code (EXPERIMENTAL, not yet verified with a receiver)"
-        default y
+        default n
         help
+            Off by default: the standard build sends the amplitude code only. Turn it on
+            here, or build with sdkconfig.pm.defaults layered on sdkconfig.defaults
+            (see "Phase modulation (experimental)" in README.md).
+
             Add the NIST enhanced WWVB phase-modulated (BPSK) time code on top of the
             amplitude code, for receivers based on the Everset ES100 chip. Each second's
             phase bit inverts the carrier when it comes back to full power, so the flip

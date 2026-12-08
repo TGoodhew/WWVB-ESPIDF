@@ -63,7 +63,7 @@ menu "WWVB Emulator Configuration"
 
     config WWVB_PHASE_MODULATION
         bool "Phase-modulated time code (EXPERIMENTAL)"
-        default y
+        default n
 
     config WWVB_WIFI_RETRY_LIMIT
         int "WiFi reconnect retry limit"

@@ -4,12 +4,12 @@ This ESP-IDF project generates a local WWVB-compatible 60 kHz signal on an ESP32
 
 The firmware provisions Wi-Fi over BLE, synchronizes UTC from SNTP, encodes the WWVB time frame, and drives a 60 kHz carrier with WWVB-style pulse-width modulation.
 
-> [!WARNING]
-> **Experimental branch.** This `phase-modulation` branch adds WWVB's phase-modulated (BPSK) time
-> code, for clocks built on the Everset ES100 receiver. The signal has been checked on the bench
-> against the NIST format, but **no phase-modulation receiver has decoded it yet**, so it is
-> unverified. It won't be merged into `main` until it has been tested with a real receiver. For a
-> working transmitter, use `main`. See [Phase modulation (experimental)](#phase-modulation-experimental).
+> [!NOTE]
+> The standard build sends WWVB's amplitude time code, which most radio-controlled clocks use.
+> WWVB's phase-modulated time code, for clocks built on the Everset ES100 receiver, is available as
+> an **experimental build option, off by default**. It has been checked on the bench against the
+> NIST format, but **no phase-modulation receiver has decoded it yet**, so it is unverified. See
+> [Phase modulation (experimental)](#phase-modulation-experimental).
 
 ## Repository Layout
 
@@ -39,9 +39,9 @@ The firmware provisions Wi-Fi over BLE, synchronizes UTC from SNTP, encodes the 
   [Transmit window](#transmit-window-neighbour-courtesy)).
 - Holds the output low (duty `0`) for the reduced-carrier part of each symbol, then restores 50% duty
   (duty `1` at 1-bit resolution). The output is never floated, so a coil can't kick back.
-- Adds the phase-modulated time code (experimental, `CONFIG_WWVB_PHASE_MODULATION`): the carrier
-  comes back each second either in phase or inverted (see
-  [Phase modulation (experimental)](#phase-modulation-experimental)).
+- Can optionally add the phase-modulated time code (experimental, off by default,
+  `CONFIG_WWVB_PHASE_MODULATION`): the carrier comes back each second either in phase or inverted
+  (see [Phase modulation (experimental)](#phase-modulation-experimental)).
 - Emits `HEALTH` log lines once per minute with frame, timing, Wi-Fi, and SNTP counters.
 - Prints `0`, `1`, and `M` once per second because `WWVBDEBUG` is enabled in `main/main.c` as checked in.
 
@@ -74,8 +74,21 @@ Behavior currently implemented in code:
 ## Phase modulation (experimental)
 
 > [!WARNING]
-> Experimental and **not yet verified with a phase-modulation receiver**. Everything below has been
-> checked against the NIST format on the bench, but an ES100-based clock hasn't locked to it yet.
+> Experimental, **off by default**, and **not yet verified with a phase-modulation receiver**.
+> Everything below has been checked against the NIST format on the bench, but an ES100-based clock
+> hasn't locked to it yet.
+
+**Turning it on.** `sdkconfig.pm.defaults` turns on `CONFIG_WWVB_PHASE_MODULATION`. Layer it on the
+normal defaults, in its own build folder so your standard `build/` and `sdkconfig` stay amplitude-only:
+
+```bash
+idf.py -B build-pm -D SDKCONFIG=build-pm/sdkconfig -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.pm.defaults" build
+idf.py -B build-pm -p COM3 flash monitor
+```
+
+Or enable "Phase-modulated time code" in `idf.py menuconfig`. At boot the firmware logs which code it
+sends: a `PM` warning when phase modulation is on, and an `Amplitude time code only` line when it's
+off. Flash the standard build again with `idf.py -p COM3 flash`.
 
 Since 2012 WWVB also carries a phase-modulated time code, described in NIST's
 [Enhanced WWVB Broadcast Format](https://www.nist.gov/document/nist-enhanced-wwvb-broadcast-format-101-2013-11-06pdf)
@@ -137,9 +150,6 @@ same pin and antenna, with no transient in the coil.
 - **Not yet done:** reception by an ES100 module or an ES100-based clock. Until that works, treat
   this as unverified.
 
-**Turning it off.** Set `CONFIG_WWVB_PHASE_MODULATION=n` for the amplitude code only, exactly as on
-`main`.
-
 ## Configuration
 
 Project-specific configuration is exposed through `idf.py menuconfig` using symbols defined in `main/Kconfig`:
@@ -170,7 +180,8 @@ Default values from `main/Kconfig`:
 - Status LED heartbeat rate: `1 Hz`
 - Carrier frequency: `60000 Hz`
 - Continuous-carrier test mode: `off` (see [Measuring the carrier frequency](#measuring-the-carrier-frequency))
-- Phase-modulated time code: `on` on this experimental branch
+- Phase-modulated time code: `off` (experimental; `sdkconfig.pm.defaults` turns it on, see
+  [Phase modulation (experimental)](#phase-modulation-experimental))
 - Wi-Fi retry limit: `10`
 
 For example, you can override these defaults in your project's `sdkconfig` with:
@@ -274,8 +285,9 @@ What exists in the codebase today:
 - `test/main/main_under_test.c` includes `main/main.c` directly with macro-based test doubles for timers, GPIO, LEDC, task notify, Wi-Fi, and event groups.
 - There are `56` `TEST_CASE(...)` definitions across those two files, 8 of them for the
   phase-modulated time code (tagged `[pm]`).
-- `test/sdkconfig.defaults` turns on `CONFIG_WWVB_TX_WINDOW_ENABLE` so the transmit-window code is
-  built and tested, although it's off by default in the firmware.
+- `test/sdkconfig.defaults` turns on `CONFIG_WWVB_TX_WINDOW_ENABLE` and
+  `CONFIG_WWVB_PHASE_MODULATION` so the transmit-window and phase-modulation code is built and
+  tested, although both are off by default in the firmware.
 - The test app starts `unity_run_menu()`, so the runner is interactive over the serial console.
 
 Build and run the test project:
@@ -555,9 +567,10 @@ limits when it's on.
 
 ## Known limitations
 
-- **Phase modulation is experimental and unverified.** This branch sends WWVB's phase-modulated
-  time code, but no ES100-based clock has decoded it yet, so whether those clocks will sync is
-  unknown. See [Phase modulation (experimental)](#phase-modulation-experimental) for what is sent,
+- **Phase modulation is experimental, off by default, and unverified.** The standard build sends
+  the amplitude code only, so clocks built on the Everset ES100 receiver won't sync to it. The
+  optional phase-modulated time code hasn't been decoded by an ES100-based clock yet, so whether
+  those clocks will sync to it is unknown. See [Phase modulation (experimental)](#phase-modulation-experimental) for what is sent,
   what isn't, and how it was checked. Clocks that read the amplitude code, which is most consumer
   clocks, ignore the phase.
 - **DUT1 and leap seconds:** DUT1 is always sent as +0.0 s and the leap-second warning as `0` (see

@@ -226,6 +226,12 @@ void app_main(void)
              CONFIG_WWVB_TX_ON_DEMAND_MINUTES, CONFIG_WWVB_TX_MAX_SYNC_AGE_HOURS);
 #endif
 
+#if CONFIG_WWVB_PHASE_MODULATION
+    ESP_LOGW("PM", "EXPERIMENTAL phase-modulated time code on (not yet verified with a receiver)");
+#else
+    ESP_LOGI("PM", "Amplitude time code only (phase modulation off)");
+#endif
+
     ESP_LOGI("NVS", "Initializing NVS partition");
 
     /* Initialize NVS partition */
