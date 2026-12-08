@@ -1,3 +1,7 @@
+// Unity tests for main/ntp_math.c ([ntp]): NTP request and reply handling, timestamp conversion,
+// the sample filter, and the crystal frequency correction ([freq]). The packets are built here, so
+// no network or time server is needed. ntp_client.c, the networking part, isn't unit tested.
+
 #include <stdint.h>
 #include <string.h>
 

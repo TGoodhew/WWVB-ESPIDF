@@ -13,14 +13,77 @@ The firmware provisions Wi-Fi over BLE, synchronizes UTC from SNTP, encodes the 
 
 ## Repository Layout
 
-- `main/main.c` contains system startup, BLE provisioning, Wi-Fi handling, SNTP synchronization, timer setup, frame buffering, and carrier modulation.
-- `main/wwvb_codec.c` and `main/wwvb_codec.h` contain the WWVB frame encoding helpers.
+- `main/main.c` contains system startup, BLE provisioning, Wi-Fi handling, the start of
+  transmission at the first SNTP sync, the second tick and carrier keying, frame buffering, the
+  transmit window, DST calculation and the `HEALTH` log.
+- `main/wwvb_codec.c` and `main/wwvb_codec.h` encode the WWVB frame: which symbol goes in each of
+  the 60 seconds of a minute, for both the amplitude and the phase time code.
 - `main/ntp_client.c` is the firmware's own SNTP client (a FreeRTOS task using lwIP sockets), and
-  `main/ntp_math.c` holds its packet handling and sample filter, kept free of ESP-IDF calls so they
-  can be unit tested.
+  `main/ntp_math.c` holds its packet handling, sample filter and crystal frequency correction, kept
+  free of ESP-IDF calls so they can be unit tested.
 - `main/Kconfig` defines the project-specific `menuconfig` options.
-- `test/` is a separate ESP-IDF Unity test project for codec logic, frame generation, ISR timing, DST logic, and selected Wi-Fi/provisioning behavior.
+- `sdkconfig.defaults` sets the board's flash size, partition table and Bluetooth options.
+  `sdkconfig.pm.defaults` and `sdkconfig.carrier_test.defaults` are layered on it for the
+  phase-modulation and carrier test builds. `partitions.csv` is the partition table.
+- `test/` is a separate ESP-IDF Unity test project for codec logic, frame generation, ISR timing, DST
+  logic, the NTP client's maths, and selected Wi-Fi/provisioning behavior.
 - `images/` contains scope and spectrum screenshots referenced below.
+
+## How It Works
+
+This section is a walk-through for anyone new to the project. The code comments go into more
+detail, starting from the comment at the top of `main/main.c`.
+
+**WWVB in one paragraph.** WWVB is a NIST radio station in Colorado that broadcasts the time on a
+60 kHz carrier. Every second it lowers the carrier at the start of the second and raises it again
+later in the second. How long it stays low is one symbol: 0.2 s for a `0`, 0.5 s for a `1`, and
+0.8 s for a marker (`M`). One minute of 60 symbols is a frame that gives the UTC minute, hour, day
+of the year, year and daylight-saving flags. A radio-controlled clock times the low periods to
+read the frame. This firmware makes the same signal locally, on one GPIO pin with a coil acting
+as a small antenna.
+
+**At start-up** (`app_main()` in `main/main.c`):
+
+1. Connect to Wi-Fi. On the first boot there are no credentials yet, so the board advertises over
+   Bluetooth LE and waits for Espressif's provisioning app to send them (see
+   [Wi-Fi Provisioning](#wi-fi-provisioning)). They are saved in flash for later boots.
+2. Start the NTP client (`main/ntp_client.c`). It asks an internet time server for the time and
+   sets the ESP32's clock ("system time") to UTC. The status LED blinks fast until it has.
+3. At the first sync, start transmitting at the next whole second. The LED changes to a slow
+   heartbeat.
+
+**Every second** (the second tick, `TimerSecond_ISR()`):
+
+1. A one-shot timer fires at the start of each second of system time. It re-arms itself for the
+   next second straight away.
+2. It works out which second of the minute this is (0-59) and looks up that second's symbol in the
+   current minute's frame.
+3. It drops the carrier and starts a second timer, which raises the carrier again after 0.2, 0.5 or
+   0.8 s (`TimerSignalReenable_ISR()`).
+
+**Every minute:** at second 30, a background task (`FrameBuilderTask()`) builds the next minute's
+frame in a spare buffer; at second 0 the tick swaps it in. At second 59 the firmware logs a
+[`HEALTH` line](#the-health-log-line).
+
+**Keeping the time right.** The ESP32's clock comes from a crystal that runs a few parts per
+million (ppm) fast or slow, which would add up to tens of milliseconds an hour. The NTP client
+asks the server again every 64 s, picks the most trustworthy of its recent replies (the one with
+the shortest network round trip), and also learns the crystal's error so it can correct the clock
+between replies. See [Second timing](#second-timing) for how and how well.
+
+**The carrier.** The 60 kHz square wave comes from the ESP32's LEDC peripheral, a hardware PWM
+generator that runs on its own once set up. The firmware only switches it between 50% duty (full
+carrier) and 0% (output held low). See [Measuring the carrier frequency](#measuring-the-carrier-frequency).
+
+Some terms used below:
+
+- **UTC:** Coordinated Universal Time, the time scale WWVB sends. Clocks add their own time zone.
+- **NTP / SNTP:** Network Time Protocol, and its simple form used by clients like this one.
+- **System time:** the ESP32's time of day, read with `gettimeofday()` and set by the NTP client.
+- **esp_timer:** ESP-IDF's microsecond timer, counting from boot. It never jumps when system time
+  is corrected, so the firmware uses it to measure intervals.
+- **ppm / ppb:** parts per million / billion. 1 ppm is 3.6 ms an hour.
+- **Slot:** the second of the minute (0-59), and so the position of a symbol in the frame.
 
 ## What The Firmware Does
 
@@ -137,7 +200,7 @@ same pin and antenna, with no transient in the coil.
 - WWVB drops its carrier by 17 dB for the low part of each second; this firmware turns it off
   completely. NIST tells receivers to read the phase only from the full-power part, so this should
   be fine.
-- The carrier runs about 4 to 6 ppm low (the board's crystal, see
+- The carrier runs about 5 to 7 ppm low (the LEDC divider's −2 ppm plus the board's crystal, see
   [Expected readings](#expected-readings)). The ES100's own crystal is specified to ±30 ppm, so it
   must already handle that much apparent offset.
 - The ES100 overloads above 0.1 Vrms at its antenna input, so keep it a little way from the coil.
@@ -206,6 +269,11 @@ Other configuration details that are hardcoded in source:
 
 - The NTP client's boot burst (8 requests 2 s apart), reply timeout (`1 s`) and filter size (the last
   `8` replies) are set in `main/ntp_client.c` and `main/ntp_math.h`.
+- The crystal frequency correction's time constant (10 minutes to 1 hour), step threshold
+  (128 ms) and limit (±500 ppm) are set in `main/ntp_math.h`.
+- `WWVBDEBUG`, defined at the top of `main/main.c`, prints each symbol as it is sent and the time
+  at the end of each minute. Comment it out for a quieter log.
+- The next minute's frame is built from second 30 (`WWVB_BUILD_NEXT_FRAME_SLOT` in `main/main.c`).
 - The LEDC duty resolution is `1-bit`, clocked from the 80 MHz APB clock (see [Expected readings](#expected-readings)).
 - The provisioning BLE service UUID is set in `main/main.c`.
 
@@ -215,7 +283,9 @@ Configure the application with:
 idf.py menuconfig
 ```
 
-For production use, change `CONFIG_WWVB_WIFI_POP` from the default value. The source includes a compile-time warning for default PoP usage in non-debug builds.
+For production use, change `CONFIG_WWVB_WIFI_POP` from the default value. If `WWVBDEBUG` is
+commented out in `main/main.c`, the build prints a reminder to do so. The preprocessor can't compare
+strings, so the reminder appears whether or not the PoP has been changed.
 
 ## Build
 
@@ -295,7 +365,8 @@ Tests live under `test/` as a separate ESP-IDF Unity project.
 
 What exists in the codebase today:
 
-- `test/main/test_main.c` defines codec-focused Unity tests.
+- `test/main/test_main.c` is the test app's entry point and holds the frame-encoding tests for
+  `main/wwvb_codec.c`.
 - `test/main/main_under_test.c` includes `main/main.c` directly with macro-based test doubles for timers, GPIO, LEDC, task notify, Wi-Fi, and event groups.
 - `test/main/test_ntp.c` tests the NTP packet handling and sample filter in `main/ntp_math.c`.
 - There are `75` `TEST_CASE(...)` definitions across those three files, 8 of them for the
@@ -335,7 +406,8 @@ Coverage areas in the current tests:
 - The transmit window: wrap past midnight and its edges, daylight saving time, the on-demand period
   after boot, a stale SNTP sync, and the tick holding the carrier off while keeping the frames in step
 - Provisioning service name formatting
-- Selected Wi-Fi event handler state transitions and retry behavior
+- Selected Wi-Fi event handler state transitions and retry behavior, and Wi-Fi power save being
+  turned off only once provisioning has released Bluetooth
 
 ## Second timing
 
@@ -369,13 +441,40 @@ like this:
   modem-sleep the access point holds the reply until the station next wakes, which delays it in one
   direction only.
 
-The `HEALTH` line reports the tick timing: `off` and `maxOff` are how late (or early, if negative)
-the tick ran against system time, `dup` counts skipped duplicate ticks, `rebuilt` counts frames built
-at the tick instead of swapped in, `step` is how far the last SNTP resync moved system time, and
-`rtt` is the round trip of the NTP reply it used, and `freq` is the crystal correction in parts per
-billion (positive when the board clock runs slow and system time is moved ahead). Every reply is also
-logged, as `NTP reply: rtt N us, clock N us from it`, and each reply the client uses as
+Every NTP reply is logged as `NTP reply: rtt N us, clock N us from it` (how far system time was
+from that reply), and each reply the client uses to set the clock as
 `Clock was N us from the reply; crystal correction now N ppb`.
+
+### The HEALTH log line
+
+Once a minute, at second 59, the firmware logs a `HEALTH` line. For example, 73 minutes after boot:
+
+```text
+HEALTH: Up:4408 sec|Frm:gen=75 sw=73 rebuilt=1 genAge=29001ms swAge=59002ms|Tick:last=999955us maxJit=9810us off=112us maxOff=9971us dup=0|Min:last=59999383us maxDrift=10302us|WiFi:dis=0 con=1 st=2|SNTP:syn=22 step=-3325us rtt=77925us freq=+10167ppb
+```
+
+| Field | Meaning | Healthy value |
+|---|---|---|
+| `Up` | Seconds since boot | |
+| `Frm:gen` | Frames built, in the background or at the tick | Goes up by one a minute |
+| `Frm:sw` | Frames swapped in at second 0 | Goes up by one a minute |
+| `Frm:rebuilt` | Frames built at the tick because none was ready | `1` (the start-up frame) |
+| `Frm:genAge`, `swAge` | Milliseconds since the last frame build and swap | About 29,000 and 59,000 |
+| `Tick:last` | Time between the last two ticks, on the esp_timer clock | About 1,000,000 us |
+| `Tick:maxJit` | Largest difference of that from 1 s since boot, including SNTP steps | Up to about 10 ms |
+| `Tick:off`, `maxOff` | How late (negative: early) the last and the worst tick ran against system time | Under 1 ms for `off` |
+| `Tick:dup` | Ticks skipped because their second had already been sent (the clock stepped back) | `0` |
+| `Min:last`, `maxDrift` | Time between the last two second-0 ticks, and its largest difference from 60 s | About 60,000,000 us |
+| `WiFi:dis`, `con` | Wi-Fi disconnects and connections since boot | |
+| `WiFi:st` | Wi-Fi state: 0 disconnected, 1 connecting, 2 connected | `2` |
+| `SNTP:syn` | Times the NTP client has set the clock | Goes up every few minutes |
+| `SNTP:step` | How far the last of those moved system time | Up to about 10 ms |
+| `SNTP:rtt` | Network round trip of the NTP reply it used | Tens of ms |
+| `SNTP:freq` | Crystal correction in parts per billion, positive when the board clock runs slow | Settles within the first hour, then moves by a ppm or two |
+
+The esp_timer periods (`Tick:last`, `Min:last`) differ slightly from 1 s and 60 s even when all is
+well. That's because they are measured on the uncorrected crystal while the ticks follow system
+time.
 
 ### Measured against GPS
 
@@ -561,6 +660,11 @@ firmware uses 1-bit duty resolution from the 80 MHz APB clock, which gets closes
 - The difference from the calculated value is the Huzzah32's 40 MHz crystal: −3.4 to −4.7 ppm on
   this board. It isn't constant. The carrier wandered by about 0.5 ppm (30 mHz) over ten minutes
   at a time, so quote a ppm figure together with when it was taken.
+- The same crystal times the firmware's clock, and the NTP client's frequency correction (`freq` in
+  the `HEALTH` line) measures it too. Both measurements say the crystal runs slow, but by different
+  amounts: about 10 ppm from the NTP client in the normal build, against 3.4 to 4.7 ppm from the
+  carrier in the carrier test build. The two were taken in different conditions (Wi-Fi on all the
+  time in the normal build, never on in the test build), and the difference hasn't been looked into.
 - Over 10 consecutive 1 s gates the carrier scattered by 0.55 mHz (1σ, 9 × 10⁻⁹), so a 1 s gate is
   enough for a single reading.
 - Don't remove `.clk_cfg = LEDC_USE_APB_CLK` from `Setup60KHzOutput()`. With `LEDC_AUTO_CLK`, the
@@ -646,7 +750,11 @@ limits when it's on.
 - Watch for `retry to connect to the AP` messages in the serial log.
 - Check SSID and password entered during provisioning.
 - Review `CONFIG_WWVB_WIFI_RETRY_LIMIT` if you want more or fewer reconnect attempts.
-- If retries are exhausted, the code sets `WIFI_FAIL_BIT`; the current `app_main()` path still waits on `WIFI_CONNECTED_BIT` before continuing.
+- If retries are exhausted, the code sets `WIFI_FAIL_BIT` and stops trying to reconnect until the
+  board is reset. Nothing acts on `WIFI_FAIL_BIT` yet: at boot, `app_main()` keeps waiting on
+  `WIFI_CONNECTED_BIT`, and after a later disconnect the firmware keeps transmitting from its own
+  clock, without NTP corrections (or, with the transmit window on, stops once the last sync is
+  older than `CONFIG_WWVB_TX_MAX_SYNC_AGE_HOURS`).
 
 ### Time never synchronizes
 

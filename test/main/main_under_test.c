@@ -1,3 +1,12 @@
+// Unity tests for main/main.c: the second tick, frame building and swapping, SNTP_callback(), the
+// transmit window, DST, and parts of Wi-Fi handling.
+//
+// How it works: main.c is compiled into this file with #include, after #define-ing selected
+// ESP-IDF calls (timers, GPIO, LEDC, task notify, Wi-Fi) to test_ fakes below. The fakes record
+// how they were called (in g_fakes) and return values the test sets, such as the system time. The
+// tests can then call main.c's functions directly, including static ones, on the target board,
+// without real timers, Wi-Fi or a time server. app_main is renamed so test_main.c's app_main runs.
+
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -116,6 +125,7 @@ typedef struct
 
 static test_fakes_t g_fakes;
 
+// Clear the fakes and put main.c's globals back to their boot values. Every test starts with this.
 static void reset_test_fakes(void)
 {
 	memset(&g_fakes, 0, sizeof(g_fakes));
