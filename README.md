@@ -298,8 +298,9 @@ What exists in the codebase today:
 - `test/main/test_main.c` defines codec-focused Unity tests.
 - `test/main/main_under_test.c` includes `main/main.c` directly with macro-based test doubles for timers, GPIO, LEDC, task notify, Wi-Fi, and event groups.
 - `test/main/test_ntp.c` tests the NTP packet handling and sample filter in `main/ntp_math.c`.
-- There are `69` `TEST_CASE(...)` definitions across those three files, 8 of them for the
-  phase-modulated time code (tagged `[pm]`) and 10 for NTP (tagged `[ntp]`).
+- There are `75` `TEST_CASE(...)` definitions across those three files, 8 of them for the
+  phase-modulated time code (tagged `[pm]`) and 16 for NTP (tagged `[ntp]`, 6 of those for the
+  crystal frequency correction, `[freq]`).
 - `test/sdkconfig.defaults` turns on `CONFIG_WWVB_TX_WINDOW_ENABLE` and
   `CONFIG_WWVB_PHASE_MODULATION` so the transmit-window and phase-modulation code is built and
   tested, although both are off by default in the firmware.
@@ -329,7 +330,8 @@ Coverage areas in the current tests:
   the slot sequence unchanged
 - NTP requests and replies: the request format, timestamp conversion (including the 2036 NTP era
   rollover), rejecting bad, stale and kiss-o'-death replies, the RFC 4330 offset and round trip,
-  and picking the best of the recent samples
+  picking the best of the recent samples, and the crystal frequency correction (learning a 12 ppm
+  error, averaging out noisy samples, treating a large jump as a step, and the frequency limit)
 - The transmit window: wrap past midnight and its edges, daylight saving time, the on-demand period
   after boot, a stale SNTP sync, and the tick holding the carrier off while keeping the frames in step
 - Provisioning service name formatting
@@ -355,6 +357,14 @@ like this:
   for each second since it was taken. Until the first sync it sends 8 requests 2 s apart (as ntpd's
   `iburst`); after that, one every `CONFIG_WWVB_NTP_POLL_SECONDS` (64 s). It sets the clock only
   from a reply newer than the last one it used.
+- The client also corrects for the board crystal's frequency error, so system time doesn't drift
+  between replies. Each time it uses a reply, the difference between the reply and its clock model
+  is the drift since the last one (plus a few ms of network noise); it adds that drift divided by a
+  time constant to its frequency estimate. The time constant is the time since the first sync, kept
+  between 10 minutes and 1 hour, so the estimate is rough at first and settles within about an
+  hour, while the noise in each reply mostly cancels out. Between replies the client puts system
+  time back on the model once a second, a step of about 10 µs at this board's 10 ppm error. (ESP-IDF's
+  `adjtime()` can't set a frequency: it only slews at a fixed 1/64 rate.)
 - Wi-Fi power save is off once provisioning is done (`CONFIG_WWVB_WIFI_POWER_SAVE_OFF`). In
   modem-sleep the access point holds the reply until the station next wakes, which delays it in one
   direction only.
@@ -362,8 +372,10 @@ like this:
 The `HEALTH` line reports the tick timing: `off` and `maxOff` are how late (or early, if negative)
 the tick ran against system time, `dup` counts skipped duplicate ticks, `rebuilt` counts frames built
 at the tick instead of swapped in, `step` is how far the last SNTP resync moved system time, and
-`rtt` is the round trip of the NTP reply it used. Every reply is also logged, as
-`NTP reply: rtt N us, clock N us from it`.
+`rtt` is the round trip of the NTP reply it used, and `freq` is the crystal correction in parts per
+billion (positive when the board clock runs slow and system time is moved ahead). Every reply is also
+logged, as `NTP reply: rtt N us, clock N us from it`, and each reply the client uses as
+`Clock was N us from the reply; crystal correction now N ppb`.
 
 ### Measured against GPS
 
@@ -376,7 +388,8 @@ WWVB second started before the GPS second.
 | Before #72: free-running 1 s timer, phase set once at the first sync | +47 ms |
 | Re-armed tick, SNTP without delay compensation | +9.5 ms, +8.9 ms |
 | Re-armed tick, lwIP SNTP with delay compensation | −7.9, −5.5, −1.5, −4.4 ms; on later boots −15.6 and −26.6 ms |
-| Own SNTP client, shortest round trip of the last 8, power save off (current) | 4 boots, 6 min each: −7.4, −2.2, −1.4, +2.3 ms average; all readings −9.4 to +4.2 ms |
+| Own SNTP client, shortest round trip of the last 8, power save off | 4 boots, 6 min each: −7.4, −2.2, −1.4, +2.3 ms average; all readings −9.4 to +4.2 ms |
+| Own SNTP client plus crystal frequency correction (current) | 1 boot, 75 min: −1.3 ms average after the first 10 min (standard deviation 2.5 ms); all readings −6.0 to +5.2 ms |
 
 ![Carrier drop 23 ms before the GPS PPS edge, at 5 ms/div](images/WWVBDropVsPPS.png)
 
@@ -397,9 +410,14 @@ WWVB second started 23 ms early.*
   the four boots in the table, the boot bursts included replies at 200–337 ms round trip and the
   client used the shortest instead (74–184 ms, depending on which pool server it drew). Later
   replies that would have moved the clock by up to 19 ms were skipped for the same reason.
-- Between corrections the clock drifts with the board crystal, about +12 ppm here (the drop moves
-  later by about 0.7 ms a minute). With the default 64 s poll, the client corrects it at least once
-  every 8 replies, so this stays within a few ms.
+- Without the crystal correction the clock drifted with the board crystal between replies, about
+  +10 to +12 ppm here (the drop moved later by 0.6–0.7 ms a minute). With it, over a 75-minute run,
+  the drift between the replies the client used was a median 0.07 ms a minute (never more than
+  0.18 ms a minute) once the first correction was in, about 10 minutes after boot, and the trend
+  over the whole run was +0.02 ms a minute. The estimate settled around +10 ppm, moving between
+  +8.3 and +13.5 ppm with the network noise in each reply.
+- What is left is that noise. Each reply the client uses still moves the clock by its own error,
+  −9.8 to +7.6 ms in that run, so the second jumps by a few ms at a resync and then holds steady.
 - With lwIP and the resync interval cut to 15 s for testing, every frame decoded correctly over 13
   resyncs, and no second was skipped or sent twice.
 - A radio-controlled clock only resolves whole seconds, so any of these errors is invisible on the

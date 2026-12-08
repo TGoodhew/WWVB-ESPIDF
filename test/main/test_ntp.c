@@ -202,3 +202,104 @@ TEST_CASE("ntp_filter_add drops the oldest sample once full", "[ntp]")
     TEST_ASSERT_TRUE(ntp_filter_best(&filter, 10000, &best));
     TEST_ASSERT_TRUE(best.rtt_us == 50000);
 }
+
+// --- Clock model and crystal frequency correction ---
+
+// A sample from a local clock that runs slow by ppm, with UTC 5000 s ahead of it, plus noise.
+static ntp_sample_t drifting_sample(int64_t local_us, int ppm, int64_t noise_us)
+{
+    ntp_sample_t s = {
+        .local_us = local_us,
+        .utc_us = local_us + (local_us * ppm) / 1000000 + 5000000000LL + noise_us,
+        .rtt_us = 30000,
+    };
+    return s;
+}
+
+TEST_CASE("ntp_clock_utc_at applies the frequency correction", "[ntp][freq]")
+{
+    ntp_clock_t clock;
+    ntp_clock_init(&clock);
+    ntp_sample_t s = sample(1000000, 30000);
+    ntp_clock_update(&clock, &s);
+
+    TEST_ASSERT_TRUE(ntp_clock_utc_at(&clock, 1000000 + 1000000000) == s.utc_us + 1000000000);
+    clock.freq_ppb = 12000; // local clock 12 ppm slow
+    TEST_ASSERT_TRUE(ntp_clock_utc_at(&clock, 1000000 + 1000000000) == s.utc_us + 1000000000 + 12000);
+}
+
+TEST_CASE("ntp_clock_update takes the first sample as it is", "[ntp][freq]")
+{
+    ntp_clock_t clock;
+    ntp_clock_init(&clock);
+    ntp_sample_t s = drifting_sample(10000000, 12, 0);
+
+    TEST_ASSERT_TRUE(ntp_clock_update(&clock, &s) == 0);
+    TEST_ASSERT_TRUE(clock.set);
+    TEST_ASSERT_EQUAL_INT32(0, clock.freq_ppb);
+    TEST_ASSERT_TRUE(ntp_clock_utc_at(&clock, s.local_us) == s.utc_us);
+}
+
+TEST_CASE("ntp_clock_update learns a 12 ppm slow crystal", "[ntp][freq]")
+{
+    ntp_clock_t clock;
+    ntp_clock_init(&clock);
+    int64_t residual_us = 0;
+
+    // A sample every 64 s for two hours
+    for (int k = 0; k <= 112; k++)
+    {
+        ntp_sample_t s = drifting_sample(10000000LL + k * 64000000LL, 12, 0);
+        residual_us = ntp_clock_update(&clock, &s);
+        if (k == 1)
+            TEST_ASSERT_TRUE(residual_us == 768); // 12 ppm over the first 64 s
+    }
+
+    TEST_ASSERT_INT32_WITHIN(500, 12000, clock.freq_ppb);
+    // ...so the clock now drifts by well under 0.1 ms between samples
+    TEST_ASSERT_TRUE(residual_us >= 0 && residual_us < 100);
+}
+
+TEST_CASE("ntp_clock_update averages out sample noise", "[ntp][freq]")
+{
+    ntp_clock_t clock;
+    ntp_clock_init(&clock);
+
+    // Samples alternately 1.5 ms early and late, as from uneven network delay
+    for (int k = 0; k <= 112; k++)
+    {
+        ntp_sample_t s = drifting_sample(10000000LL + k * 64000000LL, 12, (k % 2) ? 1500 : -1500);
+        ntp_clock_update(&clock, &s);
+    }
+
+    TEST_ASSERT_INT32_WITHIN(1500, 12000, clock.freq_ppb);
+}
+
+TEST_CASE("ntp_clock_update treats a large jump as a step, not frequency", "[ntp][freq]")
+{
+    ntp_clock_t clock;
+    ntp_clock_init(&clock);
+    ntp_sample_t s = drifting_sample(10000000, 0, 0);
+    ntp_clock_update(&clock, &s);
+
+    s = drifting_sample(74000000, 0, 200000); // 200 ms out, 64 s later
+    TEST_ASSERT_TRUE(ntp_clock_update(&clock, &s) == 200000);
+    TEST_ASSERT_EQUAL_INT32(0, clock.freq_ppb);
+    TEST_ASSERT_TRUE(ntp_clock_utc_at(&clock, s.local_us) == s.utc_us);
+}
+
+TEST_CASE("ntp_clock_update keeps the frequency within bounds", "[ntp][freq]")
+{
+    ntp_clock_t clock;
+    ntp_clock_init(&clock);
+    clock.freq_ppb = NTP_FREQ_MAX_PPB - 1000;
+    ntp_sample_t s = drifting_sample(10000000, 0, 0);
+    ntp_clock_update(&clock, &s);
+    clock.freq_ppb = NTP_FREQ_MAX_PPB - 1000;
+
+    // 100 ms ahead of the model after 64 s: 100 ms / 600 s would add 166,667 ppb
+    s.local_us += 64000000;
+    s.utc_us = ntp_clock_utc_at(&clock, s.local_us) + 100000;
+    ntp_clock_update(&clock, &s);
+    TEST_ASSERT_EQUAL_INT32(NTP_FREQ_MAX_PPB, clock.freq_ppb);
+}

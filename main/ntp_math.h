@@ -13,6 +13,16 @@
 #define NTP_FILTER_SIZE 8
 // Assumed worst-case drift of the local clock since a sample was taken, as ntpd's PHI (15 ppm)
 #define NTP_FILTER_DRIFT_PPM 15
+// Time constant of the frequency correction: the time since the first sync, kept between these.
+// Short at first so the crystal's error is learned quickly, then long so the noise in each sample
+// (a few ms) averages out.
+#define NTP_FREQ_TAU_MIN_S 600
+#define NTP_FREQ_TAU_MAX_S 3600
+// A sample this far from the clock model is treated as a step, not as frequency error (ntpd's
+// step threshold).
+#define NTP_FREQ_MAX_RESIDUAL_US 128000
+// Largest frequency correction, far beyond any working crystal.
+#define NTP_FREQ_MAX_PPB 500000
 
 typedef enum
 {
@@ -50,6 +60,18 @@ typedef struct
     int next;
 } ntp_filter_t;
 
+// Model of UTC against the local clock: the last sample used, and how much faster UTC runs than
+// the local clock (the board crystal's error, with the sign flipped). Between NTP replies system
+// time is kept on this model, so it doesn't drift with the crystal.
+typedef struct
+{
+    bool set;
+    int64_t local_us;       // the last sample used
+    int64_t utc_us;
+    int64_t first_local_us; // the first sample used, for the time constant
+    int32_t freq_ppb;       // parts per billion; positive when the local clock runs slow
+} ntp_clock_t;
+
 // Fill a client request. The transmit timestamp carries a random nonce instead of the time: the
 // server copies it into the reply's origin timestamp, which matches the reply to the request.
 void ntp_build_request(uint8_t packet[NTP_PACKET_SIZE], uint64_t nonce);
@@ -75,3 +97,11 @@ void ntp_filter_add(ntp_filter_t *filter, const ntp_sample_t *sample);
 // Pick the sample whose error can be largest by the least: half its round trip, plus how far the
 // local clock may have drifted since it was taken. False if the filter is empty.
 bool ntp_filter_best(const ntp_filter_t *filter, int64_t now_local_us, ntp_sample_t *best);
+
+void ntp_clock_init(ntp_clock_t *clock);
+// UTC at a given local time, by the model. Only meaningful once a sample has been used.
+int64_t ntp_clock_utc_at(const ntp_clock_t *clock, int64_t local_us);
+// Move the model onto a new sample. The difference between the sample and the model (returned, in
+// microseconds) is the error built up since the last sample; a share of it, the interval over the
+// time constant, goes into the frequency. Returns 0 for the first sample.
+int64_t ntp_clock_update(ntp_clock_t *clock, const ntp_sample_t *sample);
