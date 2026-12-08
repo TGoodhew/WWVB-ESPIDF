@@ -15,3 +15,6 @@ CONFIG_ESP_PROTOCOMM_SUPPORT_SECURITY_VERSION_1=y
 
 # Build the transmit-window code so its tests run (off by default in the firmware)
 CONFIG_WWVB_TX_WINDOW_ENABLE=y
+
+# Build the experimental phase-modulation code so its tests run (off by default in the firmware)
+CONFIG_WWVB_PHASE_MODULATION=y

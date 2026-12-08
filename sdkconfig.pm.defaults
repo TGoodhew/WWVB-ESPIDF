@@ -1,0 +1,3 @@
+# Layer on top of sdkconfig.defaults to add the EXPERIMENTAL phase-modulated time code.
+# See "Phase modulation (experimental)" in README.md. Not yet verified with a receiver.
+CONFIG_WWVB_PHASE_MODULATION=y

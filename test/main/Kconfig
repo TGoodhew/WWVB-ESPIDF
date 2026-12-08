@@ -61,6 +61,10 @@ menu "WWVB Emulator Configuration"
         help
             LEDC carrier frequency in Hz. WWVB nominal carrier is 60000 Hz.
 
+    config WWVB_PHASE_MODULATION
+        bool "Phase-modulated time code (EXPERIMENTAL)"
+        default n
+
     config WWVB_WIFI_RETRY_LIMIT
         int "WiFi reconnect retry limit"
         range 0 100

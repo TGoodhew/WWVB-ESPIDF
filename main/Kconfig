@@ -73,6 +73,23 @@ menu "WWVB Emulator Configuration"
             with a counter. The status LED stays solidly on as a reminder.
             Do not use for normal operation.
 
+    config WWVB_PHASE_MODULATION
+        bool "Phase-modulated time code (EXPERIMENTAL, not yet verified with a receiver)"
+        default n
+        help
+            Off by default: the standard build sends the amplitude code only. Turn it on
+            here, or build with sdkconfig.pm.defaults layered on sdkconfig.defaults
+            (see "Phase modulation (experimental)" in README.md).
+
+            Add the NIST enhanced WWVB phase-modulated (BPSK) time code on top of the
+            amplitude code, for receivers based on the Everset ES100 chip. Each second's
+            phase bit inverts the carrier when it comes back to full power, so the flip
+            happens while the carrier is off. Amplitude-only clocks ignore the phase.
+            Only one-minute time frames are sent; the 6-minute extended frames that
+            WWVB sends at XX:10 and XX:40 UTC are not.
+            EXPERIMENTAL: the signal has been checked against the NIST format, but no
+            phase-modulation receiver has decoded it yet.
+
     config WWVB_WIFI_RETRY_LIMIT
         int "WiFi reconnect retry limit"
         range 0 100

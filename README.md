@@ -4,6 +4,13 @@ This ESP-IDF project generates a local WWVB-compatible 60 kHz signal on an ESP32
 
 The firmware provisions Wi-Fi over BLE, synchronizes UTC from SNTP, encodes the WWVB time frame, and drives a 60 kHz carrier with WWVB-style pulse-width modulation.
 
+> [!NOTE]
+> The standard build sends WWVB's amplitude time code, which most radio-controlled clocks use.
+> WWVB's phase-modulated time code, for clocks built on the Everset ES100 receiver, is available as
+> an **experimental build option, off by default**. It has been checked on the bench against the
+> NIST format, but **no phase-modulation receiver has decoded it yet**, so it is unverified. See
+> [Phase modulation (experimental)](#phase-modulation-experimental).
+
 ## Repository Layout
 
 - `main/main.c` contains system startup, BLE provisioning, Wi-Fi handling, SNTP synchronization, timer setup, frame buffering, and carrier modulation.
@@ -32,6 +39,9 @@ The firmware provisions Wi-Fi over BLE, synchronizes UTC from SNTP, encodes the 
   [Transmit window](#transmit-window-neighbour-courtesy)).
 - Holds the output low (duty `0`) for the reduced-carrier part of each symbol, then restores 50% duty
   (duty `1` at 1-bit resolution). The output is never floated, so a coil can't kick back.
+- Can optionally add the phase-modulated time code (experimental, off by default,
+  `CONFIG_WWVB_PHASE_MODULATION`): the carrier comes back each second either in phase or inverted
+  (see [Phase modulation (experimental)](#phase-modulation-experimental)).
 - Emits `HEALTH` log lines once per minute with frame, timing, Wi-Fi, and SNTP counters.
 - Prints `0`, `1`, and `M` once per second because `WWVBDEBUG` is enabled in `main/main.c` as checked in.
 
@@ -61,6 +71,85 @@ Behavior currently implemented in code:
   `01` (DST ends today). They are driven from `calculateDSTDays()`, `isDaylightSavingTime()` and
   `isDstAtStartOfUtcDay()` in `main/main.c`
 
+## Phase modulation (experimental)
+
+> [!WARNING]
+> Experimental, **off by default**, and **not yet verified with a phase-modulation receiver**.
+> Everything below has been checked against the NIST format on the bench, but an ES100-based clock
+> hasn't locked to it yet.
+
+**Turning it on.** `sdkconfig.pm.defaults` turns on `CONFIG_WWVB_PHASE_MODULATION`. Layer it on the
+normal defaults, in its own build folder so your standard `build/` and `sdkconfig` stay amplitude-only:
+
+```bash
+idf.py -B build-pm -D SDKCONFIG=build-pm/sdkconfig -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.pm.defaults" build
+idf.py -B build-pm -p COM3 flash monitor
+```
+
+Or enable "Phase-modulated time code" in `idf.py menuconfig`. At boot the firmware logs which code it
+sends: a `PM` warning when phase modulation is on, and an `Amplitude time code only` line when it's
+off. Flash the standard build again with `idf.py -p COM3 flash`.
+
+Since 2012 WWVB also carries a phase-modulated time code, described in NIST's
+[Enhanced WWVB Broadcast Format](https://www.nist.gov/document/nist-enhanced-wwvb-broadcast-format-101-2013-11-06pdf)
+(Rev 1.01, 2013). Each second carries one bit as binary phase-shift keying: `0` leaves the carrier as it is and
+`1` inverts it. Clocks built on the Everset ES100 receiver use this code. Amplitude-only clocks ignore
+the phase, so the amplitude code is unchanged.
+
+**How it's generated.** The carrier comes from LEDC at 1-bit resolution, high for one of the two
+counts in each cycle. Moving the start of the high half (the LEDC `hpoint`) from count 0 to count 1
+inverts the carrier at the same frequency. The restore timer, which brings the carrier back to full
+power each second, sets the second's phase as it does so. NIST puts the phase change 100 ms into the
+second, which is always inside our carrier-off period (200, 500 or 800 ms). The receiver reads the
+phase from the full-power part, so changing it while the carrier is off gives a clean flip on the
+same pin and antenna, with no transient in the coil.
+
+**What's sent.** `encodePhaseFrame()` in `main/wwvb_codec.c` builds the one-minute time frame
+(Table 1 of the NIST document) for the same minute as the amplitude frame:
+
+- Slots `0-12`: the time-frame sync word `0011101101000`
+- Slots `13-17`: five Hamming parity bits over the time word
+- Slots `18-28, 30-38, 40-46`: the minute count since 2000-01-01 00:00 UTC, most significant bit
+  first; its lowest bit is repeated in slot `19`
+- Slots `47-48, 50-52`: DST state, from the same day-start and day-end flags as amplitude bits 57
+  and 58, with no leap second scheduled
+- Slot `49`: NIST notice bit, always `0`
+- Slots `53-58`: next DST change `011011`: 2 AM on the 2nd Sunday of March, or the 1st Sunday of
+  November when DST is on
+- Slots `29`, `39` (reserved) and `59`: `0`
+
+**What isn't sent.**
+
+- The 6-minute extended frames that WWVB sends at XX:10 and XX:40 UTC for weak-signal reception.
+  This firmware sends a normal one-minute frame every minute instead.
+- Message frames.
+
+**Differences from the real broadcast that might matter to an ES100:**
+
+- WWVB drops its carrier by 17 dB for the low part of each second; this firmware turns it off
+  completely. NIST tells receivers to read the phase only from the full-power part, so this should
+  be fine.
+- The carrier runs about 4 to 6 ppm low (the board's crystal, see
+  [Expected readings](#expected-readings)). The ES100's own crystal is specified to ±30 ppm, so it
+  must already handle that much apparent offset.
+- The ES100 overloads above 0.1 Vrms at its antenna input, so keep it a little way from the coil.
+
+**How it's been checked:**
+
+- Unit tests: the encoder reproduces the NIST worked example (Table 10, 4 July 2012 17:30 UTC) bit
+  for bit, apart from the reserved bit 39, which NIST sets arbitrarily. They also cover the parity,
+  the four DST states, and the restore timer applying each second's phase.
+- Bench, phase flip: an HP 3325B locked to a GPS-disciplined 10 MHz reference supplied a true
+  60 kHz on scope CH3, and the coil carrier's phase was measured against it every second. A test
+  build alternating the phase gave a 183.6° flip with no change in amplitude.
+- Bench, one full minute on air (2026-12-08 00:59 UTC): the coil signal was captured for the whole
+  minute. The amplitude code was read from the length of each carrier-off period, and the phase code
+  from the carrier's phase in each second's full-power part, against the 3325B reference. Both
+  matched independent encoders written from the NIST documents, with no bit errors, and the phase
+  code's time word read back as 00:59 UTC. Every second's phase step was within 28° of 0° or 180°.
+- **Not yet done:** reception by an ES100 module or an ES100-based clock. Until that works, treat
+  this as unverified.
+
 ## Configuration
 
 Project-specific configuration is exposed through `idf.py menuconfig` using symbols defined in `main/Kconfig`:
@@ -74,6 +163,7 @@ Project-specific configuration is exposed through `idf.py menuconfig` using symb
 - `CONFIG_WWVB_STATUS_HEARTBEAT_HZ`
 - `CONFIG_WWVB_CARRIER_FREQ_HZ`
 - `CONFIG_WWVB_CARRIER_TEST`
+- `CONFIG_WWVB_PHASE_MODULATION` (experimental, see [Phase modulation (experimental)](#phase-modulation-experimental))
 - `CONFIG_WWVB_WIFI_RETRY_LIMIT`
 - `CONFIG_WWVB_TX_WINDOW_ENABLE`, with `CONFIG_WWVB_TX_WINDOW_TZ`, `CONFIG_WWVB_TX_WINDOW_START`,
   `CONFIG_WWVB_TX_WINDOW_END`, `CONFIG_WWVB_TX_ON_DEMAND_MINUTES` and
@@ -90,6 +180,8 @@ Default values from `main/Kconfig`:
 - Status LED heartbeat rate: `1 Hz`
 - Carrier frequency: `60000 Hz`
 - Continuous-carrier test mode: `off` (see [Measuring the carrier frequency](#measuring-the-carrier-frequency))
+- Phase-modulated time code: `off` (experimental; `sdkconfig.pm.defaults` turns it on, see
+  [Phase modulation (experimental)](#phase-modulation-experimental))
 - Wi-Fi retry limit: `10`
 
 For example, you can override these defaults in your project's `sdkconfig` with:
@@ -191,9 +283,11 @@ What exists in the codebase today:
 
 - `test/main/test_main.c` defines codec-focused Unity tests.
 - `test/main/main_under_test.c` includes `main/main.c` directly with macro-based test doubles for timers, GPIO, LEDC, task notify, Wi-Fi, and event groups.
-- There are `48` `TEST_CASE(...)` definitions across those two files.
-- `test/sdkconfig.defaults` turns on `CONFIG_WWVB_TX_WINDOW_ENABLE` so the transmit-window code is
-  built and tested, although it's off by default in the firmware.
+- There are `56` `TEST_CASE(...)` definitions across those two files, 8 of them for the
+  phase-modulated time code (tagged `[pm]`).
+- `test/sdkconfig.defaults` turns on `CONFIG_WWVB_TX_WINDOW_ENABLE` and
+  `CONFIG_WWVB_PHASE_MODULATION` so the transmit-window and phase-modulation code is built and
+  tested, although both are off by default in the firmware.
 - The test app starts `unity_run_menu()`, so the runner is interactive over the serial console.
 
 Build and run the test project:
@@ -473,10 +567,12 @@ limits when it's on.
 
 ## Known limitations
 
-- **No phase modulation.** Since 2012 WWVB also carries a BPSK phase-modulated time code alongside
-  the amplitude code. This firmware generates the amplitude code only, so clocks built on the
-  Everset ES100 receiver, which uses the phase code, will not sync. Clocks that read the
-  amplitude code, which is most consumer clocks, are unaffected.
+- **Phase modulation is experimental, off by default, and unverified.** The standard build sends
+  the amplitude code only, so clocks built on the Everset ES100 receiver won't sync to it. The
+  optional phase-modulated time code hasn't been decoded by an ES100-based clock yet, so whether
+  those clocks will sync to it is unknown. See [Phase modulation (experimental)](#phase-modulation-experimental) for what is sent,
+  what isn't, and how it was checked. Clocks that read the amplitude code, which is most consumer
+  clocks, ignore the phase.
 - **DUT1 and leap seconds:** DUT1 is always sent as +0.0 s and the leap-second warning as `0` (see
   [WWVB Encoding Implemented Here](#wwvb-encoding-implemented-here)). Consumer clocks use neither,
   and leap seconds are due to end by 2035.
