@@ -17,6 +17,21 @@ menu "WWVB Emulator Configuration"
         help
             Hostname used by SNTP to synchronize UTC system time.
 
+    config WWVB_NTP_POLL_SECONDS
+        int "Seconds between NTP requests once in sync"
+        range 16 3600
+        default 64
+        help
+            Until the first sync the firmware sends a burst of 8 NTP requests
+            2 s apart. After that it sends one request this often. It keeps the
+            last 8 replies and sets the clock from the one with the shortest
+            round trip, since a slow round trip usually means the delay was
+            uneven and that reply would set the clock wrong. The board crystal
+            drifts by about 12 ppm (about 40 ms an hour), so frequent requests
+            keep the WWVB seconds on time. Public servers such as pool.ntp.org
+            ask clients not to poll more often than every 64 s; go lower only
+            with your own NTP server.
+
     config WWVB_WIFI_POWER_SAVE_OFF
         bool "Keep Wi-Fi awake for accurate SNTP timing"
         default y

@@ -26,17 +26,16 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <esp_timer.h>
-#include <esp_sntp.h>
 #include <driver/gpio.h>
 #include <driver/ledc.h>
 #include <esp_log.h>
 #include <esp_wifi.h>
 #include <nvs_flash.h>
 #include <esp_netif.h>
-#include <esp_netif_sntp.h>
 #include <network_provisioning/manager.h>
 #include <network_provisioning/scheme_ble.h>
 #include "wwvb_codec.h"
+#include "ntp_client.h"
 
 #define WWVBDEBUG
 
@@ -100,7 +99,7 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base, int32_t e
 static void get_device_service_name(char *service_name, size_t max);
 static void KeepWiFiAwake(void);
 void Setup60KHzOutput();
-void SNTP_callback (struct timeval *tv);
+void SNTP_callback(const struct timeval *tv, int64_t rtt_us);
 void HealthCheck_ISR();
 
 // WWVB related
@@ -173,6 +172,7 @@ typedef struct
     int64_t last_tick_offset_us;   // tick time minus the whole second it was meant for (system time)
     int64_t max_tick_offset_us;    // largest absolute tick offset seen
     int64_t last_sntp_step_us;     // how far the last SNTP resync moved system time
+    int64_t last_sntp_rtt_us;      // round trip of the NTP reply the last sync used
     uint32_t frames_rebuilt;       // frames built at the tick because no matching staged frame was ready
     uint32_t duplicate_ticks;      // ticks skipped because their second was already transmitted
 } runtime_metrics_t;
@@ -188,15 +188,6 @@ esp_timer_handle_t TimerCarrierRestore = NULL;
 esp_timer_handle_t TimerSecond = NULL;
 esp_timer_handle_t TimerSyncWait = NULL;
 
-// After the first SNTP sync, resync this many times at the short interval before settling on
-// CONFIG_LWIP_SNTP_UPDATE_DELAY. Measured against GPS, the first compensated sync after boot was
-// always bad: its request took 100-200 ms longer to reach the server than the reply took to come
-// back, whether it was sent 3 s or 30 s after the first sync, and it set the clock 40-60 ms ahead.
-// The cause isn't known. Every later sync was within about 10 ms, so a short burst leaves a good
-// sample in place for the hour.
-#define WWVB_BOOT_RESYNCS 4
-#define WWVB_BOOT_RESYNC_INTERVAL_MS 15000
-static int bootResyncsLeft = 0;
 #if CONFIG_WWVB_STATUS_HEARTBEAT_ENABLE
 esp_timer_handle_t TimerHeartbeat = NULL;
 #endif
@@ -300,20 +291,7 @@ void SetupSNTP()
     // Toggle every half-cycle to achieve configured full-cycle blink rate.
     ESP_ERROR_CHECK(esp_timer_start_periodic(TimerSyncWait, status_led_blink_period_us));
 
-    esp_sntp_config_t sntp_config = ESP_NETIF_SNTP_DEFAULT_CONFIG(ntpServer);
-    sntp_config.sync_cb = SNTP_callback;
-
-    // sntp_set_time_sync_notification_cb(SNTP_callback);
-    ESP_ERROR_CHECK(esp_netif_sntp_init(&sntp_config));
-
-    if (esp_netif_sntp_sync_wait(pdMS_TO_TICKS(10000)) != ESP_OK)
-    {
-        ESP_LOGI("SNTP", "Failed to update system time within 10s timeout");
-    }
-    else
-    {
-        ESP_LOGI("SNTP", "System time updated");
-    }
+    ntp_client_start(ntpServer, CONFIG_WWVB_NTP_POLL_SECONDS, SNTP_callback);
 }
 
 // System time and esp_timer time at the last second tick, used to measure how far an SNTP resync
@@ -321,38 +299,34 @@ void SetupSNTP()
 static int64_t lastTickSystemUs = 0;
 static int64_t lastTickTimerUs = 0;
 
-void SNTP_callback (struct timeval *tv)
+// Called by the NTP client each time it sets system time.
+void SNTP_callback(const struct timeval *tv, int64_t rtt_us)
 {
     runtime_metrics.sntp_syncs++;
     runtime_metrics.last_sync_time_ms = esp_timer_get_time() / 1000;
+    runtime_metrics.last_sntp_rtt_us = rtt_us;
 
     if (transmissionStarted)
     {
         // A later resync only corrects system time. The second tick re-arms from system time every
         // second and the slot is derived from it, so transmission follows the correction without
         // the timers or frame buffers being touched here.
+        if (lastTickTimerUs == 0)
+        {
+            // No tick yet, so nothing to measure the step against.
+            ESP_LOGI("SNTP", "SNTP resync before the first tick (rtt %lld us)", rtt_us);
+            return;
+        }
         int64_t synced_us = (int64_t)tv->tv_sec * 1000000LL + (int64_t)tv->tv_usec;
         int64_t predicted_us = lastTickSystemUs + (esp_timer_get_time() - lastTickTimerUs);
         runtime_metrics.last_sntp_step_us = synced_us - predicted_us;
-        ESP_LOGI("SNTP", "SNTP resync moved system time by %+lld us", runtime_metrics.last_sntp_step_us);
-        if (bootResyncsLeft > 0 && --bootResyncsLeft == 0)
-        {
-            // Boot burst done: lwIP reads the interval after this callback, for the next request.
-            esp_sntp_set_sync_interval(CONFIG_LWIP_SNTP_UPDATE_DELAY);
-        }
+        ESP_LOGI("SNTP", "SNTP resync moved system time by %+lld us (rtt %lld us)",
+                 runtime_metrics.last_sntp_step_us, rtt_us);
         return;
     }
 
-    ESP_LOGI("SNTP", "SNTP Syncronized");
+    ESP_LOGI("SNTP", "SNTP Syncronized (rtt %lld us)", rtt_us);
     transmissionStarted = true;
-
-    // lwIP skips round-trip compensation when the clock is decades out, as it is at the first sync
-    // (system time starts in 1970), so this first time is late by the one-way network delay. Ask
-    // for compensated syncs now instead of waiting for the hourly one: a short burst, since the
-    // first of them can't be trusted (see WWVB_BOOT_RESYNCS).
-    bootResyncsLeft = WWVB_BOOT_RESYNCS;
-    esp_sntp_set_sync_interval(WWVB_BOOT_RESYNC_INTERVAL_MS);
-    esp_sntp_restart();
 
     if (esp_timer_is_active(TimerSyncWait))
         ESP_ERROR_CHECK(esp_timer_stop(TimerSyncWait));
@@ -919,7 +893,7 @@ void HealthCheck_ISR()
     int64_t swap_age_ms = (runtime_metrics.last_frame_swapped_ms > 0) ? (now_ms - runtime_metrics.last_frame_swapped_ms) : -1;
 
     runtime_metrics.uptime_sec = esp_timer_get_time() / 1000000;
-    ESP_LOGI("HEALTH", "Up:%llu sec|Frm:gen=%lu sw=%lu rebuilt=%lu genAge=%lldms swAge=%lldms|Tick:last=%lldus maxJit=%lldus off=%lldus maxOff=%lldus dup=%lu|Min:last=%lldus maxDrift=%lldus|WiFi:dis=%lu con=%lu st=%d|SNTP:syn=%lu step=%lldus",
+    ESP_LOGI("HEALTH", "Up:%llu sec|Frm:gen=%lu sw=%lu rebuilt=%lu genAge=%lldms swAge=%lldms|Tick:last=%lldus maxJit=%lldus off=%lldus maxOff=%lldus dup=%lu|Min:last=%lldus maxDrift=%lldus|WiFi:dis=%lu con=%lu st=%d|SNTP:syn=%lu step=%lldus rtt=%lldus",
              runtime_metrics.uptime_sec,
              runtime_metrics.frames_generated,
              runtime_metrics.frames_swapped,
@@ -937,7 +911,8 @@ void HealthCheck_ISR()
              runtime_metrics.wifi_reconnects,
              wifi_state,
              runtime_metrics.sntp_syncs,
-             runtime_metrics.last_sntp_step_us);
+             runtime_metrics.last_sntp_step_us,
+             runtime_metrics.last_sntp_rtt_us);
 }
 
 void ZeroCarrier()

@@ -36,8 +36,6 @@ int test_gettimeofday(struct timeval *tv, void *tz);
 #undef xEventGroupSetBits
 #define xEventGroupSetBits test_xEventGroupSetBits
 #define esp_wifi_get_mac test_esp_wifi_get_mac
-#define sntp_restart test_sntp_restart
-#define sntp_set_sync_interval test_sntp_set_sync_interval
 #define esp_wifi_set_ps test_esp_wifi_set_ps
 #define network_prov_mgr_deinit test_network_prov_mgr_deinit
 
@@ -60,8 +58,6 @@ int test_gettimeofday(struct timeval *tv, void *tz);
 #undef esp_wifi_connect
 #undef xEventGroupSetBits
 #undef esp_wifi_get_mac
-#undef sntp_restart
-#undef sntp_set_sync_interval
 #undef esp_wifi_set_ps
 #undef network_prov_mgr_deinit
 
@@ -113,10 +109,6 @@ typedef struct
 	uint8_t fake_mac[6];
 	int wifi_get_mac_calls;
 
-	int sntp_restart_calls;
-	int sntp_interval_calls;
-	uint32_t sntp_last_interval_ms;
-
 	int wifi_set_ps_calls;
 	wifi_ps_type_t wifi_last_ps;
 	int prov_deinit_calls;
@@ -151,7 +143,6 @@ static void reset_test_fakes(void)
 	TimerCarrierRestore = (esp_timer_handle_t)0x10;
 	TimerSecond = (esp_timer_handle_t)0x13;
 	TimerSyncWait = (esp_timer_handle_t)0x15;
-	bootResyncsLeft = 0;
 #if CONFIG_WWVB_STATUS_HEARTBEAT_ENABLE
 	TimerHeartbeat = (esp_timer_handle_t)0x16;
 #endif
@@ -277,18 +268,6 @@ esp_err_t test_esp_wifi_get_mac(wifi_interface_t ifx, uint8_t mac[6])
 	g_fakes.wifi_get_mac_calls++;
 	memcpy(mac, g_fakes.fake_mac, 6);
 	return ESP_OK;
-}
-
-bool test_sntp_restart(void)
-{
-	g_fakes.sntp_restart_calls++;
-	return true;
-}
-
-void test_sntp_set_sync_interval(uint32_t interval_ms)
-{
-	g_fakes.sntp_interval_calls++;
-	g_fakes.sntp_last_interval_ms = interval_ms;
 }
 
 esp_err_t test_esp_wifi_set_ps(wifi_ps_type_t type)
@@ -614,40 +593,30 @@ TEST_CASE("SNTP_callback first sync starts the tick at the next whole second", "
 	reset_test_fakes();
 	struct timeval tv = {.tv_sec = MINUTE0 + 25, .tv_usec = 250000};
 
-	SNTP_callback(&tv);
+	SNTP_callback(&tv, 31000);
 
 	TEST_ASSERT_TRUE(transmissionStarted);
 	TEST_ASSERT_EQUAL_UINT32(750000UL, (uint32_t)started_once_us(TimerSecond));
 	TEST_ASSERT_EQUAL_UINT32(WWVB_DUTY_FULL, g_fakes.ledc_last_duty);
 	TEST_ASSERT_EQUAL_UINT32(1, runtime_metrics.sntp_syncs);
-
-	// Compensated resyncs start now, at the short boot interval
-	TEST_ASSERT_EQUAL_INT(1, g_fakes.sntp_restart_calls);
-	TEST_ASSERT_EQUAL_UINT32(WWVB_BOOT_RESYNC_INTERVAL_MS, g_fakes.sntp_last_interval_ms);
-	TEST_ASSERT_EQUAL_INT(WWVB_BOOT_RESYNCS, bootResyncsLeft);
+	TEST_ASSERT_EQUAL_INT32(31000, (int32_t)runtime_metrics.last_sntp_rtt_us);
 }
 
-TEST_CASE("SNTP_callback goes back to the configured interval after the boot resyncs", "[main][sntp]")
+TEST_CASE("SNTP_callback resync before the first tick reports no step", "[main][sntp]")
 {
 	reset_test_fakes();
 	struct timeval tv = {.tv_sec = MINUTE0 + 25, .tv_usec = 250000};
-	SNTP_callback(&tv);
-	int interval_calls = g_fakes.sntp_interval_calls;
+	SNTP_callback(&tv, 31000);
+	int calls_before = g_fakes.start_once_calls;
 
-	for (int i = 1; i < WWVB_BOOT_RESYNCS; i++)
-	{
-		SNTP_callback(&tv);
-		TEST_ASSERT_EQUAL_INT(interval_calls, g_fakes.sntp_interval_calls);
-	}
+	// A second sync lands before the first tick has fired
+	g_fakes.fake_now_us = 400000;
+	SNTP_callback(&tv, 28000);
 
-	// The last boot resync sets the long interval, once
-	SNTP_callback(&tv);
-	TEST_ASSERT_EQUAL_INT(interval_calls + 1, g_fakes.sntp_interval_calls);
-	TEST_ASSERT_EQUAL_UINT32(CONFIG_LWIP_SNTP_UPDATE_DELAY, g_fakes.sntp_last_interval_ms);
-
-	SNTP_callback(&tv);
-	TEST_ASSERT_EQUAL_INT(interval_calls + 1, g_fakes.sntp_interval_calls);
-	TEST_ASSERT_EQUAL_INT(1, g_fakes.sntp_restart_calls);
+	TEST_ASSERT_EQUAL_UINT32(2, runtime_metrics.sntp_syncs);
+	TEST_ASSERT_EQUAL_INT32(0, (int32_t)runtime_metrics.last_sntp_step_us);
+	TEST_ASSERT_EQUAL_INT32(28000, (int32_t)runtime_metrics.last_sntp_rtt_us);
+	TEST_ASSERT_EQUAL_INT(calls_before, g_fakes.start_once_calls);
 }
 
 TEST_CASE("SNTP_callback resync mid-minute does not change the slot sequence", "[main][sntp]")
@@ -669,13 +638,12 @@ TEST_CASE("SNTP_callback resync mid-minute does not change the slot sequence", "
 	int duty_calls_before = g_fakes.ledc_set_duty_calls;
 	g_fakes.fake_now_us = 100400000;
 	struct timeval synced = {.tv_sec = MINUTE0 + 25, .tv_usec = 410000};
-	SNTP_callback(&synced);
+	SNTP_callback(&synced, 27000);
 
 	TEST_ASSERT_EQUAL_INT(calls_before, g_fakes.start_once_calls);
 	TEST_ASSERT_EQUAL_INT(duty_calls_before, g_fakes.ledc_set_duty_calls);
 	TEST_ASSERT_EQUAL_PTR(old_active, activeWWVBBuffer);
 	TEST_ASSERT_EQUAL_PTR(old_staging, stagingWWVBBuffer);
-	TEST_ASSERT_EQUAL_INT(0, g_fakes.sntp_restart_calls);
 	TEST_ASSERT_EQUAL_INT32(9850, (int32_t)runtime_metrics.last_sntp_step_us);
 
 	// The already-armed tick now fires 9.85 ms late by the corrected clock: still second 26

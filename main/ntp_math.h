@@ -1,0 +1,77 @@
+// NTP packet handling and sample selection for the firmware's own SNTP client (RFC 4330).
+// Pure functions with no ESP-IDF dependencies, so they can be unit tested.
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#define NTP_PACKET_SIZE 48
+// Seconds from the NTP epoch (1900-01-01) to the Unix epoch (1970-01-01)
+#define NTP_UNIX_EPOCH_OFFSET 2208988800LL
+// Number of recent samples the filter chooses from
+#define NTP_FILTER_SIZE 8
+// Assumed worst-case drift of the local clock since a sample was taken, as ntpd's PHI (15 ppm)
+#define NTP_FILTER_DRIFT_PPM 15
+
+typedef enum
+{
+    NTP_REPLY_OK = 0,
+    NTP_REPLY_SHORT,          // fewer than 48 bytes
+    NTP_REPLY_NOT_SERVER,     // mode isn't 4 (server)
+    NTP_REPLY_WRONG_ORIGIN,   // doesn't answer our request (stale or spoofed)
+    NTP_REPLY_KISS,           // stratum 0: kiss-o'-death, the server refused
+    NTP_REPLY_UNSYNCHRONIZED, // the server says its own clock isn't set
+    NTP_REPLY_BAD_TIMES,      // missing timestamps, or sent before received
+} ntp_reply_status_t;
+
+// Server timestamps from a reply, as Unix time in microseconds.
+typedef struct
+{
+    int64_t receive_us;  // when the server received the request (T2)
+    int64_t transmit_us; // when the server sent the reply (T3)
+} ntp_reply_t;
+
+// One request and reply. local_us is the midpoint of send and receive on the local monotonic
+// clock (esp_timer), and utc_us is the server's midpoint, so UTC at local_us is utc_us. That is
+// the RFC 4330 offset; it's wrong by half the difference between the uplink and downlink delay,
+// which can be at most half the round trip.
+typedef struct
+{
+    int64_t local_us;
+    int64_t utc_us;
+    int64_t rtt_us; // round trip, less the time the server held the request
+} ntp_sample_t;
+
+typedef struct
+{
+    ntp_sample_t samples[NTP_FILTER_SIZE];
+    int count;
+    int next;
+} ntp_filter_t;
+
+// Fill a client request. The transmit timestamp carries a random nonce instead of the time: the
+// server copies it into the reply's origin timestamp, which matches the reply to the request.
+void ntp_build_request(uint8_t packet[NTP_PACKET_SIZE], uint64_t nonce);
+
+// Check a reply to the request sent with nonce, and return its server timestamps.
+ntp_reply_status_t ntp_parse_reply(const uint8_t *packet, size_t length, uint64_t nonce, ntp_reply_t *reply);
+
+// Convert a 64-bit NTP timestamp to Unix microseconds. Seconds below 2^31 are taken to be in NTP
+// era 1 (from 2036-02-07), so this is right from 1968 to 2104.
+int64_t ntp_timestamp_to_unix_us(uint64_t timestamp);
+
+// Make a sample from the local send and receive times (esp_timer) and the reply.
+ntp_sample_t ntp_make_sample(int64_t sent_local_us, int64_t received_local_us, const ntp_reply_t *reply);
+
+// UTC at a given local time, by the sample.
+int64_t ntp_sample_utc_at(const ntp_sample_t *sample, int64_t local_us);
+
+const char *ntp_reply_status_name(ntp_reply_status_t status);
+
+void ntp_filter_clear(ntp_filter_t *filter);
+// Add a sample, replacing the oldest once the filter holds NTP_FILTER_SIZE.
+void ntp_filter_add(ntp_filter_t *filter, const ntp_sample_t *sample);
+// Pick the sample whose error can be largest by the least: half its round trip, plus how far the
+// local clock may have drifted since it was taken. False if the filter is empty.
+bool ntp_filter_best(const ntp_filter_t *filter, int64_t now_local_us, ntp_sample_t *best);

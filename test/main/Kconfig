@@ -16,6 +16,13 @@ menu "WWVB Emulator Configuration"
         help
             Hostname used by SNTP to synchronize UTC system time.
 
+    config WWVB_NTP_POLL_SECONDS
+        int "Seconds between NTP requests once in sync"
+        range 16 3600
+        default 64
+        help
+            Mirrors the application option.
+
     config WWVB_WIFI_POWER_SAVE_OFF
         bool "Keep Wi-Fi awake for accurate SNTP timing"
         default y
